@@ -495,7 +495,7 @@ struct PleDev {
     norm_query_w: CudaSlice<u16>,
     norm_conv_w: CudaSlice<u16>,
     conv_w: CudaSlice<u16>,     // [10240*4] f16, row-major [d][k]
-    shards: Vec<std::fs::File>, // 128 trellis shard files
+    shards: Arc<[std::fs::File]>, // shared with detached SSD read-ahead workers
     // RAM-resident n-gram table (owner flag 2026-09-25; the reference implementation's EXL3_NGRAM_STREAM=0): each
     // shard's data section read once at load. None = per-token pread through the page cache —
     // measured 0.35 ms/round host when the cache holds the working set, 2.0-2.7 ms when GPU

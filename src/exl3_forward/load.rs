@@ -1432,7 +1432,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                         let shard_data_off = pfx.w_off.clone();
                         Some(PleDev {
                             key_w, value_w, key_km, value_km, conv_w, norm_key_w, norm_query_w, norm_conv_w,
-                            shards, ram, shard_data_off, rows_per_shard, row_k: 0, row_bytes: fp4l_fwd::PLE_FX_ROW,
+                            shards: shards.into(), ram, shard_data_off, rows_per_shard, row_k: 0, row_bytes: fp4l_fwd::PLE_FX_ROW,
                             head_offsets, head_vocab_sizes, layer_multipliers: [lm[0], lm[1], lm[2]],
                             head_bias_bits: Vec::new(), head_bias_f32: Vec::new(), codebook: Vec::new(),
                             eos: ple_eos, fx: Some(pfx), bf: ple_bf, conv_f, norm_f,
@@ -1594,7 +1594,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                         norm_key_w,
                         norm_query_w,
                         norm_conv_w,
-                        shards,
+                        shards: shards.into(),
                         ram,
                         shard_data_off,
                         rows_per_shard,

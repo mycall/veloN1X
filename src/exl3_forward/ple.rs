@@ -4,6 +4,7 @@
 
 use super::*;
 
+mod read_ahead;
 #[cfg(all(windows, target_arch = "aarch64"))]
 mod row_reuse;
 
@@ -676,10 +677,9 @@ impl PleDev {
     /// for the RAM-resident table.
     pub(super) fn warm_ahead(&self, prompt: &[u32], from: usize, to: usize) {
         if self.ram.get().is_some() || from >= to || to > prompt.len() { return; }
-        let tok = |i: usize| -> i32 { prompt[i] as i32 };
-        let mut reqs: Vec<(u32, u64, u8)> = Vec::with_capacity((to - from) * 32);
-        for i in from..to {
-            let h = [if i >= 2 { tok(i - 2) } else { self.eos }, if i >= 1 { tok(i - 1) } else { self.eos }, tok(i)];
+        let histories: Vec<_> = read_ahead::distinct_histories(prompt, from..to, self.eos).collect();
+        let mut reqs = Vec::with_capacity(histories.len() * if self.fx.is_some() { 32 } else { 16 });
+        for h in histories {
             for uid in self.ngram_uids(&h) {
                 let shard = (uid / self.rows_per_shard) as usize;
                 if shard >= self.shards.len() { continue; }
@@ -696,10 +696,7 @@ impl PleDev {
         reqs.sort_unstable_by_key(|r| (r.0, r.1));
         reqs.dedup_by_key(|r| (r.0, r.1 >> 12, (r.1 + r.2 as u64 - 1) >> 12));
         crate::metrics::ple_warm_ahead(((to - from) * 16) as u64, reqs.len() as u64); // engagement receipt (owner_check)
-        let files: Vec<std::fs::File> = match self.shards.iter().map(|f| f.try_clone()).collect::<std::io::Result<_>>() {
-            Ok(v) => v,
-            Err(_) => return,
-        };
+        let files = Arc::clone(&self.shards);
         let nt = (reqs.len() / 256).clamp(1, 16);
         std::thread::spawn(move || {
             use crate::positioned_io::FileExt;
