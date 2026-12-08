@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="assets/velogb10_logo.png" alt="veloGB10" width="480">
+  <img src="assets/velogb10_logo.png" alt="veloN1X" width="480">
 </p>
 
-# veloGB10
+# veloN1X
 
-**A from-scratch Rust + CUDA inference engine for NVIDIA GB10 machines (DGX Spark and compatible OEM systems) — one box, or a cluster of up to eight, tensor-parallel over Velo-Fabric.**
+**A from-scratch Rust + CUDA inference engine for NVIDIA GB10 machines (RTX Spark and compatible OEM systems) — one box, or a cluster of up to eight, tensor-parallel over Velo-Fabric.**
 
-One binary serves a hand-selected set of large language models — dense, MoE, hybrid GatedDeltaNet + GQA, and vision-language — from NVFP4/FP8 and EXL3 (ExLlamaV3 trellis) packs, with speculative decoding, prefix caching, and an OpenAI-compatible API. Every model family is ported, measured, and gated on real GB10 hardware before it ships.
+One binary serves a hand-selected set of large language models — dense, MoE, hybrid GatedDeltaNet + GQA, and vision-language — from NVFP4/FP8 and EXL3 (ExLlamaV3 trellis) packs, with speculative decoding, prefix caching, and an OpenAI-compatible API. Every model family is ported, measured, and gated on real N1X hardware inside Windows on ARM.
 
 ---
 
@@ -14,10 +14,10 @@ One binary serves a hand-selected set of large language models — dense, MoE, h
 
 **Website & docs:** **[veloengine.ai](https://veloengine.ai)** — quickstart, guides, and live docs.
 
-**One-line binary installer** (aarch64 Linux, GB10 GPU; no build, no root):
+**One-line binary installer** (aarch64 Linux, N1X GPU; no build, no root):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sf-stav/veloGB10/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/mycall/veloN1X/main/install.sh | sh
 ```
 
 Then serve a model (self-update later with `gb10_inference --update`):
@@ -32,7 +32,7 @@ gb10_inference --server --model-dir <model-dir> --port 9000
 
 ## Supported models & performance
 
-All numbers are **directly measured** on GB10 clusters (DGX Spark, 128 GB unified LPDDR5x, Velo-Fabric 200GbE RoCEv2), labeled with pack and topology. Full per-topology tables: [docs/usage-guides/BEST_WAYS_TO_RUN.md](docs/usage-guides/BEST_WAYS_TO_RUN.md). Details and measurement conventions: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+All numbers are **directly measured** on N1X clusters (RTX Spark, 128 GB unified LPDDR5x, Velo-Fabric 200GbE RoCEv2), labeled with pack and topology. Full per-topology tables: [docs/usage-guides/BEST_WAYS_TO_RUN.md](docs/usage-guides/BEST_WAYS_TO_RUN.md). Details and measurement conventions: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 | Model | Recommended pack | Decode (T=0 / sampled) | Long-ctx prefill / decode | Multi-user (sust / e2e) | Topologies |
 | :--- | :--- | :---: | :---: | :---: | :--- |
@@ -94,7 +94,7 @@ More docs in [docs/](docs/): [PERFORMANCE.md](docs/PERFORMANCE.md) (full benchma
 
 The [RTX Spark N1X porting plan](docs/RTX_SPARK_N1X_PORTING_PLAN.md) tracks native Windows ARM64 bring-up, measured shared-memory capacity, and the tests required for a Windows release.
 
-- 1–8× NVIDIA DGX Spark (GB10, sm_121a); multi-box TP uses the ConnectX-7 interconnect / Velo-Fabric
+- 1–8× NVIDIA RTX Spark (N1X, sm_121a); multi-box TP uses the ConnectX-7 interconnect / Velo-Fabric
 - Prebuilt release binary (recommended), or Rust + CUDA toolkit to build from source (`cargo build --release`)
 - NVFP4/FP8- or EXL3-quantized model packs (links per family in the guides)
 
@@ -106,7 +106,7 @@ The [RTX Spark N1X porting plan](docs/RTX_SPARK_N1X_PORTING_PLAN.md) tracks nati
 
 ## Sponsorship & support
 
-veloGB10 is a **one-man project by [Stav Katsoulis](https://github.com/sf-stav)** — kernels, scheduler, transport, gates, docs, and releases are all done in one person's limited time. Bug reports and well-formed issues are always free and welcome. If you need something specific and soon — a model port, a feature, tuning for your workload, TP beyond your current topology — **special work requests are taken on at a price**: open an issue describing the work and it will be quoted.
+veloN1X is a **one-man project by [Stav Katsoulis](https://github.com/sf-stav)** — kernels, scheduler, transport, gates, docs, and releases are all done in one person's limited time. Bug reports and well-formed issues are always free and welcome. If you need something specific and soon — a model port, a feature, tuning for your workload, TP beyond your current topology — **special work requests are taken on at a price**: open an issue describing the work and it will be quoted.
 
 ## Acknowledgements
 
@@ -116,7 +116,7 @@ Community contributions are credited per-release in [CREDITS.md](CREDITS.md) and
 - Hugging Face `tokenizers` / `safetensors`; `minijinja`; `axum` + `tokio`.
 - Alibaba's Qwen team, DeepSeek, Google, inclusionAI, Tencent, z-lab — the model families this engine serves.
 - [`tool-eval-bench`](https://github.com/SeraphimSerapis/tool-eval-bench/) — the benchmark harness behind every number.
-- NVIDIA — the DGX Spark.
+- NVIDIA — the RTX Spark.
 
 ## AI full disclosure
 
