@@ -7,6 +7,7 @@
 //! piece of this module is host-side (reader, codecs, references, probes); the kernels live in
 //! `kernels/gpu_fp4l.cu` (module `gpu_fp4l`) and the dispatch in `exl3_forward/fp4l_fwd.rs`.
 pub mod csf;
+pub(crate) mod codec;
 pub mod pack;
 pub mod probe;
 

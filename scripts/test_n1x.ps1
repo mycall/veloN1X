@@ -32,6 +32,22 @@ try {
     if ($LASTEXITCODE) { throw 'Could not compile native BF12 tests' }
     & target/n1x_bf12_tests.exe
     if ($LASTEXITCODE) { throw 'Native BF12 tests failed' }
+    # The release's half crate carries transitive dependencies. Cargo versions
+    # use either a shared deps directory or separate per-crate output directories.
+    $rlibs = @(Get-ChildItem -LiteralPath $release -Recurse -Filter '*.rlib')
+    $half = $rlibs | Where-Object Name -Like 'libhalf-*.rlib' | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+    if (!$half) { throw 'Missing native half library' }
+    $searchDirs = @($rlibs.DirectoryName)
+    $searchDirs += @(Get-ChildItem -LiteralPath target/release -Recurse -Filter '*.dll' | Select-Object -ExpandProperty DirectoryName)
+    $flags = @('--edition=2021','--target','aarch64-pc-windows-msvc','--test','-O','--extern',"half=$($half.FullName)")
+    $flags += @($searchDirs | Sort-Object -Unique | ForEach-Object { "-Ldependency=$_" })
+    $flags += @('src/fp4l/codec.rs','-o','target/n1x_ple_codec_tests.exe')
+    $argFile = Join-Path (Resolve-Path $release).Path 'n1x_ple_codec_args.txt'
+    [IO.File]::WriteAllLines($argFile, [string[]]$flags, [Text.UTF8Encoding]::new($false))
+    & rustc "@$argFile"
+    if ($LASTEXITCODE) { throw 'Could not compile the native FP4-Local PLE test' }
+    & target/n1x_ple_codec_tests.exe
+    if ($LASTEXITCODE) { throw 'FP4-Local PLE lookup and scalar decoder disagree' }
     foreach ($case in 'budget_cases','position_check') {
         $output = "target/n1x_$case.exe"
         & rustc --edition=2021 --target aarch64-pc-windows-msvc --extern "anyhow=$($anyhow.FullName)" "tests/n1x/$case.rs" -o $output

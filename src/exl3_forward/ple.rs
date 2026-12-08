@@ -583,20 +583,18 @@ impl PleDev {
     /// WP05: the fetch is unchanged; the decode is the exact group rewrite (ple_decode_row_fast)
     /// unless --wp05-off disables `row`.
     pub(super) fn embed_row(&self, uids: &[i64; 16], out: &mut [u16]) -> Result<()> {
+        if !wp05_on("row") {
+            return self.embed_row_ref(uids, out);
+        }
         assert_eq!(out.len(), 2560);
         let mut raw = [0u8; PLE_ROW_MAX];
         if let Some(fx) = self.fx.as_ref() {
             // FP4L: NVFP4 rows (e2m1 * e4m3 * gs, one RN to f16)
             for (hh, &uid) in uids.iter().enumerate() {
                 self.fetch_row(uid, &mut raw)?;
-                fp4l_fwd::ple_fx_decode(&raw, fx.gs, &mut out[hh * 160..(hh + 1) * 160]);
+                fx.decoder.decode(&raw, &mut out[hh * 160..(hh + 1) * 160]);
             }
             return Ok(());
-        }
-        // The WP05 row switch selects the fast or reference trellis decoder.
-        // FP4L above has its own encoding and is also used by embed_row_ref.
-        if !wp05_on("row") {
-            return self.embed_row_ref(uids, out);
         }
         for (hh, &uid) in uids.iter().enumerate() {
             self.fetch_row(uid, &mut raw)?;
@@ -800,11 +798,15 @@ impl PleDev {
     /// and ple_decode_row_ref is the old inner loop verbatim.
     fn embed_row_ref(&self, uids: &[i64; 16], out: &mut [u16]) -> Result<()> {
         assert_eq!(out.len(), 2560);
-        if self.fx.is_some() { return self.embed_row(uids, out); } // FP4L: one decoder (exact by construction)
         let mut raw = [0u8; PLE_ROW_MAX];
         for (hh, &uid) in uids.iter().enumerate() {
             self.fetch_row(uid, &mut raw)?;
-            let (bias, o) = (&self.head_bias_bits[hh * 160..(hh + 1) * 160], &mut out[hh * 160..(hh + 1) * 160]);
+            let o = &mut out[hh * 160..(hh + 1) * 160];
+            if let Some(fx) = self.fx.as_ref() {
+                crate::fp4l::codec::ple_row_reference(&raw, fx.gs, o);
+                continue;
+            }
+            let bias = &self.head_bias_bits[hh * 160..(hh + 1) * 160];
             if self.row_k == 5 {
                 ple_decode_row_ref(<&[u8; 102]>::try_from(&raw[..102]).unwrap(), bias, &self.codebook, o);
             } else {

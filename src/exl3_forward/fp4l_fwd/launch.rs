@@ -167,6 +167,7 @@ pub(crate) struct PleFx {
     pub s_off: Vec<u64>,
     /// the table's single weight_scale_2 (dequant multiplies by it)
     pub gs: f32,
+    pub decoder: crate::fp4l::codec::PleRowDecoder,
 }
 
 /// FP4L PLE row: 80 B nibbles then 10 B E4M3 scales (the RAM table interleaves them this way too).

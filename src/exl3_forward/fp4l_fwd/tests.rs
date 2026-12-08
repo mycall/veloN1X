@@ -319,7 +319,7 @@
         for (i, b) in raw.iter_mut().enumerate() { *b = if i < 80 { (i * 37 % 256) as u8 } else { 0x30 + (i as u8 % 8) }; }
         let gs = 3.3242e-5f32;
         let mut out = [0u16; 160];
-        ple_fx_decode(&raw, gs, &mut out);
+        crate::fp4l::codec::PleRowDecoder::new(gs).decode(&raw, &mut out);
         let h = crate::fp4l::pack::Nv4Host { packed: raw[..80].to_vec(), scales: raw[80..].to_vec(), gs, n: 1, k: 160 };
         let mut r = vec![0f32; 160];
         h.row_f32(0, &mut r);

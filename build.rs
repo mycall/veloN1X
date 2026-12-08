@@ -106,7 +106,7 @@ fn main() {
         ("gpu_dsv41.cu", "gpu_dsv41.ptx", "sm_121a"),
         // FP4L (PLAN/FP4L_DESIGN.md): nvidia/Qwen3.8-Flash-Next-FP4-Local weight kernels (MXFP8 W8A16,
         // f16-weight, NVFP4 experts) for the EXL3 trunk; sm_121a for the e2m1x2 -> f16x2 cvt (SM12x family form).
-        ("gpu_fp4l.cu", "gpu_fp4l.ptx", "sm_121a"),
+        (if windows_arm64 { "gpu_fp4l_n1x.cu" } else { "gpu_fp4l.cu" }, "gpu_fp4l.ptx", "sm_121a"),
         // INKLING2 (PLAN/INKLING2_MINI_PORT.md): the Inkling-2 family module; sections are kernels/gpu_inkling2/*.cuh
         // (bands per leg, see the .cu). sm_121a for the FP4 / FP8 expert paths. Loaded by src/inkling2/gpu/ only.
         ("gpu_inkling2.cu", "gpu_inkling2.ptx", "sm_121a"),
@@ -684,6 +684,13 @@ fn restamp_ptx_build_id(ptx: &str, old_id: u64, new_id: u64) -> Option<String> {
 /// SPLIT1 Wave 3: the section files of an include-split kernel, `kernels/<stem>/*.cuh` for `<stem>.cu`, as
 /// `kernels/<stem>/<name>.cuh` strings in sorted (= include) order. Empty for a kernel that is one file.
 fn kernel_sections(src_name: &str) -> Vec<String> {
+    if src_name == "gpu_fp4l_n1x.cu" {
+        // The native wrapper includes the full shared translation unit before
+        // its N1X routing kernels. Track both for cache invalidation and build IDs.
+        let mut inputs = vec!["kernels/gpu_fp4l.cu".to_string()];
+        inputs.extend(kernel_sections("gpu_fp4l.cu"));
+        return inputs;
+    }
     let stem = src_name.strip_suffix(".cu").unwrap_or(src_name);
     let dir = format!("kernels/{stem}");
     let mut v: Vec<String> = match std::fs::read_dir(&dir) {

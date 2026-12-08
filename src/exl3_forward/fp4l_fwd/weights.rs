@@ -496,20 +496,8 @@ pub(crate) fn fx_ple_table(fp: &Fp4lPack, ple_key: &str) -> Result<(Vec<std::fs:
         w_off.push(w.off);
         s_off.push(sc.off);
     }
-    Ok((files, PleFx { w_off, s_off, gs }, rows))
-}
-
-/// Decode one FP4L PLE row (90 B: nibbles then scales) into 160 f16 bits: e2m1 * e4m3 * gs, one RN.
-pub(crate) fn ple_fx_decode(raw: &[u8], gs: f32, out: &mut [u16]) {
-    use crate::fp4l::pack::{e4m3, E2M1};
-    for b in 0..10 {
-        let s = e4m3(raw[80 + b]) * gs;
-        for j in 0..8 {
-            let byte = raw[b * 8 + j];
-            out[b * 16 + 2 * j] = half::f16::from_f32(E2M1[(byte & 0xF) as usize] * s).to_bits();
-            out[b * 16 + 2 * j + 1] = half::f16::from_f32(E2M1[(byte >> 4) as usize] * s).to_bits();
-        }
-    }
+    let decoder = crate::fp4l::codec::PleRowDecoder::new(gs);
+    Ok((files, PleFx { w_off, s_off, gs, decoder }, rows))
 }
 
 /// `--ple-ram ram` for the FP4L table: every shard's rows interleaved as 90-B records in RAM.

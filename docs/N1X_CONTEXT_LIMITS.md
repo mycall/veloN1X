@@ -82,6 +82,12 @@ Both builds returned `[1, 2]` on the stack-tracing question with thinking disabl
 
 The Base pack also answered all eight questions correctly with thinking enabled, MTP disabled and the `--wp05-off row` diagnostic active. The isolated thinking-disabled stack question produced the same wrong answer on Base. The plain server recorded six interleaved steps and zero packed rounds.
 
+### CPU embedding lookup and GPU prefill routing
+
+The subsequent Windows ARM64 release build (SHA-256 `cf1367b710ed121589d29f961dc18bb98baf43095c01e38eff7be49df34498c5`) used the 8 KiB per-model embedding lookup and stable grouped CUDA routing. On the same laptop and DotH checkpoint, all eight thinking-enabled answers were correct and all 998 generated token IDs matched the previous build. The run exercised 74 packed rounds and six decode steps during joining prefills. The archived code, prose, long-input and multi-turn fixtures each matched all 128 token IDs, bringing the total compared to 1,510. These are correctness checks. [Implementation and native probes](RTX_SPARK_N1X_PORTING_PLAN.md#instruction-review-on-the-48-sm-n1x)
+
+The Base pack served the same eight thinking-enabled prompts with MTP disabled. All eight answers, completion lengths and finish reasons matched the previous Base report. The server recorded six interleaved decode steps.
+
 ### Previous native release trials
 
 The local test adapter was the 48-SM `10DE:2E03` RTX Spark N1X running Windows build 28000 and NVIDIA driver 621.47. Both native release-profile binaries report v0.8.3 and kernel build `3a4cc17a1be80264`.

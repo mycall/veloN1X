@@ -9,6 +9,25 @@ use super::*;
 
 pub(super) fn nv4_moe_fn() -> &'static str { if e2m1_int() { "xf_nv4_moe_i" } else { "xf_nv4_moe" } }
 
+// workspace holds ceil(r/256) rows of ne 32-bit counters. The tile list has
+// the same layout and capacity as xq_moe_pf_count. cand doubles as block-local
+// rank scratch until the scatter publishes final positions.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stable_route(l: &Launcher, ids: u64, cnt: u64, offsets: u64, tiles: u64, ntiles: u64,
+                           row_tok: u64, row_eidx: u64, cand: u64, workspace: u64,
+                           r: usize, ne: usize, topk: usize, tile_rows: usize) -> Result<()> {
+    anyhow::ensure!(r > 0 && r <= i32::MAX as usize && (1..=512).contains(&ne)
+                    && (1..=i32::MAX as usize).contains(&topk) && (1..=i32::MAX as usize).contains(&tile_rows),
+                    "FP4L stable routing: invalid dimensions {r} routes, {ne} experts, topk {topk}, tile rows {tile_rows}");
+    let blocks = r.div_ceil(256) as u32;
+    xflaunch!(l, "xf_route_rank", (blocks, 1, 1), (256, 1, 1), 0,
+              (ids, cand, workspace, r as i32, ne as i32))?;
+    xflaunch!(l, "xf_route_offsets", (1, 1, 1), (512, 1, 1), 0,
+              (workspace, cnt, offsets, tiles, ntiles, blocks as i32, ne as i32, tile_rows as i32))?;
+    xflaunch!(l, "xf_route_scatter", (blocks, 1, 1), (256, 1, 1), 0,
+              (ids, cand, workspace, offsets, row_tok, row_eidx, r as i32, ne as i32, topk as i32))
+}
+
 /// The tile-list classes the smem-tiled xf_nv4_tc serves (mt 4 and 8: 64-row sub-blocks); bit-identical to
 /// xf_nv4_tiles_m4 there. Classes 1 and 2 keep xf_nv4_tiles_m1 / m2 (a 64-row CTA would idle most of its rows).
 pub(super) fn nv4_tc_fn(mt: usize) -> Option<&'static str> {
@@ -121,17 +140,26 @@ NVFP4 form: the FP4-Local experts keep the device-routed tile lists");
         let cap = occupied + (r - occupied) / (16 * mt);
         vec![(mt, *psc.pf_tiles.device_ptr() as u64, *psc.pf_ntiles.device_ptr() as u64, cap as u32)]
     };
-    if pe {
-        xqlaunch!(l, "xq_moe_pf_count4", (1, 1, 1), (1024, 1, 1), 0,
-                  (ids_route, r as i32, ne as i32, &mut psc.cnt, &mut psc.offs_row, &mut psc.pf_tiles4,
-                   &mut psc.pf_ntiles4, max_tiles as i32))?;
+    // After top-k the router logits are dead. Reuse their allocation for block
+    // counts on N1X. Short tails can use the existing two-launch route.
+    if cfg!(all(windows, target_arch = "aarch64")) && !pe && r > 256 && (1..=512).contains(&ne)
+        && r.div_ceil(256) <= psc.logits_r.len() / ne {
+        stable_route(l, ids_route, *psc.cnt.device_ptr(), *psc.offs_row.device_ptr(),
+                     *psc.pf_tiles.device_ptr(), *psc.pf_ntiles.device_ptr(), *psc.row_tok.device_ptr(),
+                     *psc.row_eidx.device_ptr(), *psc.cand.device_ptr(), lp, r, ne, topk, 16 * mt)?;
     } else {
-        xqlaunch!(l, "xq_moe_pf_count", (1, 1, 1), (1024, 1, 1), 0,
-                  (ids_route, r as i32, ne as i32, &mut psc.cnt, &mut psc.offs_row, &mut psc.pf_tiles,
-                   &mut psc.pf_ntiles, (16 * mt) as i32))?;
+        if pe {
+            xqlaunch!(l, "xq_moe_pf_count4", (1, 1, 1), (1024, 1, 1), 0,
+                      (ids_route, r as i32, ne as i32, &mut psc.cnt, &mut psc.offs_row, &mut psc.pf_tiles4,
+                       &mut psc.pf_ntiles4, max_tiles as i32))?;
+        } else {
+            xqlaunch!(l, "xq_moe_pf_count", (1, 1, 1), (1024, 1, 1), 0,
+                      (ids_route, r as i32, ne as i32, &mut psc.cnt, &mut psc.offs_row, &mut psc.pf_tiles,
+                       &mut psc.pf_ntiles, (16 * mt) as i32))?;
+        }
+        xqlaunch!(l, "xq_moe_pf_place", (ne as u32, 1, 1), (256, 1, 1), 0,
+                  (ids_route, r as i32, topk as i32, &psc.offs_row, &mut psc.row_tok, &mut psc.row_eidx, &mut psc.cand))?;
     }
-    xqlaunch!(l, "xq_moe_pf_place", (ne as u32, 1, 1), (256, 1, 1), 0,
-              (ids_route, r as i32, topk as i32, &psc.offs_row, &mut psc.row_tok, &mut psc.row_eidx, &mut psc.cand))?;
     if ep.is_some() {
         // rows [offs_row[ne_l], r) hold no local pick: give them a valid index (see kernel)
         xqlaunch!(l, "xq_moe_pf_ep_fill", (r.div_ceil(256).min(1024) as u32, 1, 1), (256, 1, 1), 0,

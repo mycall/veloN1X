@@ -45,6 +45,12 @@ pub(super) const XF_FNS: &[&str] = &[
     "xf_mx8_dequant_bf16", "xf_copy_u16", "xf_b32_to_rm", "xf_hc_fuse_b32", "xf_mx8_tc", "xf_bf16_tc", "xf_nv4_tc", "xf_nv4_tc_i",
     "xf_dhs_screen", "xf_dhs_select", "xf_dhs_rescore", "xf_dhs_screen_m", "xf_dhs_select_m", "xf_dhs_rescore_m", "xf_tr_gemm", "xf_tr_combine", "xf_router_topk",
     "xf_mx8_gemm_x2", "xf_bf16_small",
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    "xf_route_rank",
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    "xf_route_offsets",
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    "xf_route_scatter",
 ];
 
 /// Launch an entry of the gpu_fp4l module on the trunk's stream (the xqlaunch! contract minus PDL:

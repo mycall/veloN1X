@@ -465,17 +465,7 @@ impl Fp4lPack {
 // Exact host decoders (the reference side of every FP4L gate).
 // --------------------------------------------------------------------------------------------
 
-/// E2M1 code (sign in bit 3) -> value.
-pub const E2M1: [f32; 16] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
-
-/// OCP E4M3 ("fn": no infinities, 0x7F/0xFF = NaN) byte -> f32, exact.
-pub fn e4m3(b: u8) -> f32 {
-    let s = if b & 0x80 != 0 { -1.0f32 } else { 1.0 };
-    let e = ((b >> 3) & 0xF) as i32;
-    let m = (b & 7) as f32;
-    if e == 15 && (b & 7) == 7 { return f32::NAN; }
-    if e == 0 { s * m / 8.0 * 2f32.powi(-6) } else { s * (1.0 + m / 8.0) * 2f32.powi(e - 7) }
-}
+pub use super::codec::{e4m3, E2M1};
 
 /// UE8M0 byte -> 2^(b - 127) (0xFF = NaN).
 pub fn ue8m0(b: u8) -> f32 {

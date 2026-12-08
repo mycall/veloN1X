@@ -3,6 +3,9 @@
 
 use super::*;
 
+#[cfg(all(windows, target_arch = "aarch64"))]
+mod routing;
+
 // ================================================================================================
 // --probe-fp4l-gpu: the FIRST GPU check of the FP4L kernels (PLAN/FP4L_GPU_RUNBOOK.md rung 1).
 // Real pack tensors, deterministic activations, an exact host reference (f64 sums of the exactly
@@ -366,6 +369,8 @@ pub fn probe_gpu(dir: &str) -> Result<()> {
     load_module(&dev)?;
     let s = crate::gpu::fork_blocking_stream(&dev);
     let l = Launcher { dev: &dev, stream: &s };
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    routing::check(&dev, &l)?;
     let mut fails = 0usize;
     let mut seed = 0x5EED_F4F4u64;
 
