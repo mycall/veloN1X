@@ -20,7 +20,7 @@ This plan covers checkout `78501b9` and the November 16, 2026 edition of NVIDIA'
 
 All memory figures above use GiB (`2^30` bytes). Store counters as integer bytes, and label displays and existing CLI units explicitly. Adding the descriptor fields describes nominal GPU accessibility. Adding DXGI budget to CUDA free, or adding host available to either, counts overlapping bytes twice. A 111.235 GiB descriptor also cannot guarantee a 111 GiB model load. KV, graphs, workspaces, load-time copies and other applications all affect the fit. [NVIDIA UMA layout](https://docs.nvidia.com/rtx-spark/rtx-spark-porting-guide/latest/uma/index.html) · [CUDA allocation and reporting](https://docs.nvidia.com/rtx-spark/rtx-spark-porting-guide/latest/uma/umacuda.html) · [DXGI budget semantics](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_4/nf-dxgi1_4-idxgiadapter3-queryvideomemoryinfo)
 
-### Kernel evidence from the laptop
+### Kernel evidence from the upstream baseline
 
 - **Native FP4 executed.** From an ARM64 Visual Studio developer prompt, the commands below built the repository's standalone block-scaled FP4 MMA kernel. The quantizer matched all 768 packed words. All 512 BF16 outputs matched the CPU reference exactly on this input. This is a small functional test. It establishes neither a throughput baseline nor whole-model parity. [FP4 harness](../kernels/mxfp4_bench.cu)
 - **The production batch module fails a clean Windows PTX compile.** Four expressions in the TQ split-K code use an undefined `uint` at lines 823, 827, 869 and 873. Give the intended unsigned 32-bit operations explicit types and exercise both TQ builds. The FP4 probe alone would miss this build failure. [Split-K kernels](../kernels/gpu_batch/07_splitk_tq_gq.cuh)
@@ -107,4 +107,37 @@ Ship a distinctly named Windows ARM64 artifact with embedded, verified kernels a
 
 Publish a row for each tested PCI ID, RAM/carveout configuration, driver, pack/precision, maximum **demonstrated** lanes/context, power mode and sustained measurement. Mark CPU-only CI, kernel-only probes and full native serving distinctly. Establish the initial row on `2E03`, then add `2E06` and `2E13` after physical qualification. Report the above-96-GiB result with its host floor and observed budget. Publish multi-node support when a real Windows transport passes the existing byte-identity and recovery gates. The guide's Vulkan/OpenGL loader and NVAPI library-selection chapters apply if those APIs enter the product. DXGI supplies the adapter and budget queries for this CUDA service. [Graphics loaders](https://docs.nvidia.com/rtx-spark/rtx-spark-porting-guide/latest/porting/vk-gl.html) · [NVAPI](https://docs.nvidia.com/rtx-spark/rtx-spark-porting-guide/latest/porting/nvapi.html)
 
-**Current evidence stops at** adapter and budget queries, one native FP4 execution, a failed clean batch-module compile and a reproduced cross-ABI PTX mismatch. Full native serving, a live working set beyond 96 GiB, throughput and energy measurements are implementation acceptance tests.
+## Running the local FP4-Local packs on the n1x branch
+
+Keep upstream updates on `main`. The native port and its platform-specific qualification live on `n1x`, so fixes from upstream can be cherry-picked and retested there. The working profiles use the two Qwen3.8 packs supplied for this laptop.
+
+From the repository root on Windows ARM64, build once with the ARM64 Rust target, Visual Studio ARM64 C++ tools and the ARM64 CUDA toolkit selected by `CUDA_PATH`. The launcher defaults to `%USERPROFILE%\models`. Pass `-ModelsRoot` for another directory.
+
+```powershell
+.\scripts\build_n1x.cmd
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File scripts/run_n1x.ps1 -Model Base -Mode Preflight
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File scripts/run_n1x.ps1 -Model DotH -Mode Preflight
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File scripts/run_n1x.ps1 -Model Base -Mode Probe
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File scripts/run_n1x.ps1 -Model Base
+```
+
+Use Ctrl+C to stop the foreground server, then select `-Model DotH` to use the bundled MTP sidecar. Both profiles bind to `127.0.0.1:9000` with one lane, a 4,096-token context and a 128-token generation limit. Base disables MTP. Both use SSD reads for the 26.822 GiB n-gram table. Graphs can capture lazily. The 21 indexed shard files occupy 95.174 GiB in each pack. The DotH sidecar adds 843,843,256 bytes (SHA-256 `3e268ee64627bde096323810914e75e1fafc64a0308ecc1e4f2d0b3a998baa25`). Keep only one profile running at a time.
+
+With the server running, send the greedy smoke request from a second PowerShell window.
+
+```powershell
+$url = 'http://127.0.0.1:9000'
+$id = (Invoke-RestMethod "$url/v1/models").data[0].id
+$body = @{
+    model = $id
+    messages = @(@{ role = 'user'; content = 'What is 2 + 2? Respond with just the digit.' })
+    temperature = 0
+    max_tokens = 32
+    chat_template_kwargs = @{ enable_thinking = $false }
+} | ConvertTo-Json -Depth 5
+(Invoke-RestMethod "$url/v1/chat/completions" -Method Post -ContentType 'application/json' -Body $body).choices[0]
+```
+
+On December 8, 2026, both model directories passed the native GPU numerical probe with zero failing checks. Each server answered the prompt above with `4` using 26 prompt tokens and two completion tokens including termination. Both streaming responses delivered the same digit, `finish_reason=stop` and `[DONE]`. The Base boot reported `spec=plain`. DotH selected all 6,203 tensors in its sidecar and reported `spec=mtp`. The respective times from launch to listening were 318.8 and 317.7 seconds on this laptop. These are individual startup observations.
+
+The native executable imports ARM64 CUDA and DXGI libraries. All 2,591 entry signatures across 25 generated PTX modules match the upstream references. Concurrent positioned reads from a real 5,003,237,060-byte model shard matched sequential reads across the 2 and 4 GiB boundaries. The Windows admission provider measured 95.986 GiB dedicated, 15.249 GiB shared, a 110.485 GiB local budget and 103.244 GiB CUDA free in one sample. The provider re-queries these counters at startup. The estimated device peaks for these profiles were 87.29 GiB and 88.07 GiB. In a separate admission test with simulated budgets, a 98 GiB device peak fit with adequate host headroom. Reducing each of CUDA free, DXGI remaining budget, available host physical memory and available commit independently produced a refusal. A verified working set above 96 GiB, Linux-reference logit parity, sustained throughput and energy remain separate qualification gates.
