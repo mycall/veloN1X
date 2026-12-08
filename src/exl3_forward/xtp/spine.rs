@@ -41,7 +41,7 @@ impl FwdModel {
         static GET_EDGES_V2: std::sync::OnceLock<Option<GetEdgesV2>> = std::sync::OnceLock::new();
         let get_edges_v2 = *GET_EDGES_V2.get_or_init(|| {
             let sym = b"cuGraphGetEdges_v2\0";
-            let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, sym.as_ptr() as *const libc::c_char) };
+            let p = unsafe { crate::positioned_io::cuda_symbol(sym.as_ptr() as *const libc::c_char) };
             if p.is_null() { None } else { Some(unsafe { std::mem::transmute::<*mut libc::c_void, GetEdgesV2>(p) }) }
         });
         let query_edges = |from_p: *mut sys::CUgraphNode, to_p: *mut sys::CUgraphNode, ed_p: *mut u64, cnt: &mut usize| -> sys::CUresult {

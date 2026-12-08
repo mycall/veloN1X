@@ -3,7 +3,7 @@
 use super::manifest::{Geometry, SourceLayer, TensorRef, RECORD_BYTES, SCALE_BYTES, VALUE_BYTES};
 use anyhow::{anyhow, bail, Context, Result};
 use std::fs::File;
-use std::os::unix::fs::FileExt;
+use crate::positioned_io::FileExt;
 use std::path::{Path, PathBuf};
 
 /// Parse a safetensors header; returns (header_len + 8, header json).
@@ -94,6 +94,9 @@ pub fn read_records(files: &SourceFiles, layers: &[SourceLayer], li: usize, row0
     Ok(())
 }
 
+#[cfg(windows)]
+pub fn fadvise_dontneed(f: &File, off: u64, len: u64) { let _ = (f, off, len); }
+#[cfg(target_os = "linux")]
 pub fn fadvise_dontneed(f: &File, off: u64, len: u64) {
     use std::os::fd::AsRawFd;
     unsafe {

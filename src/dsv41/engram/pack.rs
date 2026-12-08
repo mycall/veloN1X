@@ -6,6 +6,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use crate::boot_report::{Progress, Unit};
@@ -16,6 +17,9 @@ const CHUNK_ROWS: usize = 32768;
 const SINK_BYTES: usize = 4 << 20;
 
 /// Free bytes on the filesystem holding `p`.
+#[cfg(windows)]
+pub fn free_bytes(p: &Path) -> Result<u64> { Ok(crate::n1x::disk_free(p)?) }
+#[cfg(target_os = "linux")]
 pub fn free_bytes(p: &Path) -> Result<u64> {
     let c = std::ffi::CString::new(p.to_str().ok_or_else(|| anyhow!("non-utf8 path"))?)?;
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -51,6 +55,7 @@ pub trait SinkOut: Write {
     fn done(&mut self) -> Result<()> { Ok(()) }
 }
 impl SinkOut for File {
+    #[cfg(target_os = "linux")]
     fn behind(&mut self, from: u64, len: u64) {
         let fd = self.as_raw_fd();
         unsafe {

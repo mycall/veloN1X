@@ -18,6 +18,11 @@ fn main() {
         println!("{}", gb10_inference::startup::version_line());
         return;
     }
+    #[cfg(windows)]
+    if parse_tp_world(&args).unwrap_or(1) != 1 || args.iter().any(|a| matches!(a.split('=').next(), Some("--head" | "--node" | "--update"))) {
+        eprintln!("Windows ARM64 supports local single-GPU execution. Distributed serving and self-update require a supported platform.");
+        std::process::exit(2);
+    }
     // --update: self-update to the latest GitHub release (installed apps only; never a TP
     // node process). Explicit only — the boot path below merely NOTIFIES.
     if args.iter().skip(1).any(|a| a == "--update") {
@@ -33,6 +38,7 @@ fn main() {
     // Boot-time version notification (never a replacement): one colored line when a newer
     // GitHub release exists. SILENT on no-network / rate-limit / curl-missing; skip entirely
     // under --no-update-check or on a TP node (the head is the only rank that should talk).
+    #[cfg(not(windows))]
     if !args.iter().skip(1).any(|a| a == "--no-update-check") {
         let tp_world = parse_tp_world(&args).unwrap_or(1);
         let is_node = args.iter().skip(1).any(|a| a == "--node");

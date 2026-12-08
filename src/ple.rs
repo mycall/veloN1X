@@ -17,7 +17,7 @@
 //!     prefill chunk — the NVMe page cache keeps the hot rows.
 
 use std::collections::HashMap;
-use std::os::unix::fs::FileExt;
+use crate::positioned_io::FileExt;
 use std::path::Path;
 
 const MASK64: u128 = (1u128 << 64) - 1;
@@ -200,7 +200,7 @@ pub struct PleBf16Meta {
 impl PleBf16Meta {
     pub fn discover(model_dir: &Path, ple_layer: usize) -> anyhow::Result<Option<Self>> {
         use std::io::Read;
-        use std::os::unix::fs::FileExt;
+        use crate::positioned_io::FileExt;
         let idx_path = model_dir.join("model.safetensors.index.json");
         if !idx_path.is_file() {
             return Ok(None);
@@ -365,7 +365,9 @@ impl PleBf16Ssd {
             let res: Vec<std::io::Result<()>> = std::thread::scope(|sc| {
                 let hs: Vec<_> = misses.chunks(per).map(|chunk| {
                     sc.spawn(move || -> std::io::Result<()> {
+                        #[cfg(target_os = "linux")]
                         use std::os::unix::io::AsRawFd;
+                        #[cfg(target_os = "linux")]
                         for &(_, r) in chunk {
                             let sidx = (r / rps) as usize;
                             let off = shards[sidx].byte_offset + ((r % rps) as u64) * (rb as u64);
@@ -447,7 +449,9 @@ impl PleSsd {
             let res: Vec<std::io::Result<()>> = std::thread::scope(|sc| {
                 let hs: Vec<_> = misses.chunks(per).map(|chunk| {
                     sc.spawn(move || -> std::io::Result<()> {
+                        #[cfg(target_os = "linux")]
                         use std::os::unix::io::AsRawFd;
+                        #[cfg(target_os = "linux")]
                         for &(_, r) in chunk {
                             unsafe { libc::posix_fadvise(file.as_raw_fd(), r * rb as i64, rb as i64, libc::POSIX_FADV_WILLNEED); }
                         }

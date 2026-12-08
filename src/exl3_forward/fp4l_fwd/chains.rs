@@ -155,7 +155,7 @@ pub(crate) fn mtp_sidecar_open(path: &str) -> Result<MtpSidecar> {
 pub(crate) fn mtp_sidecar_quad(dev: &Arc<CudaDevice>, sc: &MtpSidecar, stem: &str) -> Result<Option<Quad>> {
     let get = |suffix: &str| sc.hdr.get(&format!("{stem}.{suffix}"));
     let (Some(tm), Some(su), Some(sv), Some(m1)) = (get("trellis"), get("suh"), get("svh"), get("mul1")) else { return Ok(None) };
-    use std::os::unix::fs::FileExt;
+    use crate::positioned_io::FileExt;
     let f = std::fs::File::open(&sc.path).with_context(|| format!("open {}", sc.path))?;
     let read = |e: &crate::exl3::HdrEntry| -> Result<Vec<u8>> {
         let mut b = vec![0u8; e.n_bytes];

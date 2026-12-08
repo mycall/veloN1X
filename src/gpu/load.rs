@@ -10,10 +10,12 @@ impl GpuModel {
         // while we process this one, so the serial `std::fs::read` finds its pages already in
         // flight. No mmap, no extra memory — WILLNEED is a self-throttling kernel hint. Declared
         // by hand (no libc dep): glibc has had it forever.
+        #[cfg(target_os = "linux")]
         extern "C" { fn posix_fadvise(fd: std::os::raw::c_int, offset: i64, len: i64,
                                       advice: std::os::raw::c_int) -> std::os::raw::c_int; }
         const POSIX_FADV_WILLNEED: std::os::raw::c_int = 3;
         let readahead = |p: &std::path::Path| {
+            #[cfg(target_os = "linux")]
             if let Ok(f) = std::fs::File::open(p) {
                 use std::os::fd::AsRawFd;
                 unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, POSIX_FADV_WILLNEED); }
@@ -1773,7 +1775,9 @@ impl GpuModel {
                     let mut buf = Vec::with_capacity(f.metadata().map(|m| m.len() as usize).unwrap_or(0));
                     use std::io::Read;
                     f.read_to_end(&mut buf)?;
+                    #[cfg(target_os = "linux")]
                     let fd = std::os::unix::io::AsRawFd::as_raw_fd(&f);
+                    #[cfg(target_os = "linux")]
                     unsafe { libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED); }
                     buf
                 };

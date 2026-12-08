@@ -105,6 +105,9 @@ pub(super) fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     crate::arg_value(args, name)
 }
 
+#[cfg(windows)]
+pub(super) fn local_ipv4s() -> Vec<String> { vec![std::net::Ipv4Addr::LOCALHOST.to_string()] }
+#[cfg(target_os = "linux")]
 pub(super) fn local_ipv4s() -> Vec<String> {
     let mut out = Vec::new();
     unsafe {

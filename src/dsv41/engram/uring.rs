@@ -42,6 +42,9 @@ pub struct Ring {
 unsafe impl Send for Ring {}
 
 impl Ring {
+    #[cfg(windows)]
+    pub fn new(entries: u32) -> io::Result<Self> { Err(io::ErrorKind::Unsupported.into()) }
+    #[cfg(target_os = "linux")]
     pub fn new(entries: u32) -> io::Result<Self> {
         let mut p = Params::default();
         let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, entries as libc::c_long, &mut p as *mut Params) } as i32;
@@ -88,6 +91,9 @@ impl Ring {
     }
 
     /// Submit everything queued and wait for at least `min_complete` completions.
+    #[cfg(windows)]
+    pub fn submit_and_wait(&mut self, min_complete: u32) -> io::Result<()> { Err(io::ErrorKind::Unsupported.into()) }
+    #[cfg(target_os = "linux")]
     pub fn submit_and_wait(&mut self, min_complete: u32) -> io::Result<()> {
         let flags = if min_complete > 0 { ENTER_GETEVENTS } else { 0 };
         let r = unsafe { libc::syscall(libc::SYS_io_uring_enter, self.fd as libc::c_long, self.to_submit as libc::c_long, min_complete as libc::c_long, flags as libc::c_long, 0usize, 0usize) };
@@ -105,6 +111,9 @@ impl Ring {
     /// Run the ring's deferred completion work without waiting (io_uring_enter with GETEVENTS and
     /// min_complete 0), so a reader that spins on the completion queue instead of blocking still sees
     /// every completion promptly. Also submits anything queued. (EIO)
+    #[cfg(windows)]
+    pub fn flush_events(&mut self) -> io::Result<()> { Err(io::ErrorKind::Unsupported.into()) }
+    #[cfg(target_os = "linux")]
     pub fn flush_events(&mut self) -> io::Result<()> {
         let r = unsafe { libc::syscall(libc::SYS_io_uring_enter, self.fd as libc::c_long, self.to_submit as libc::c_long, 0 as libc::c_long, ENTER_GETEVENTS as libc::c_long, 0usize, 0usize) };
         if r < 0 {
@@ -137,6 +146,7 @@ impl Ring {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for Ring {
     fn drop(&mut self) {
         unsafe {
@@ -164,6 +174,7 @@ impl AlignedBuf {
         let ptr = unsafe { std::alloc::alloc(layout) };
         assert!(!ptr.is_null());
         unsafe {
+            #[cfg(target_os = "linux")]
             if len >= (2 << 20) {
                 libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_HUGEPAGE);
             }

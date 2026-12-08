@@ -19,7 +19,9 @@ use super::manifest::{EngramIoError, Geometry, HeadManifest, PackedHead, ReadSpa
 use super::uring::{AlignedBuf, Ring};
 use anyhow::{bail, Result};
 use std::collections::VecDeque;
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -43,6 +45,9 @@ pub struct HeadFile {
 }
 
 impl HeadFile {
+    #[cfg(windows)]
+    pub fn open(dir: &Path, head: usize, lay: &EngramLayout) -> Result<Self> { bail!("Engram io_uring requires Linux") }
+    #[cfg(target_os = "linux")]
     pub fn open(dir: &Path, head: usize, lay: &EngramLayout) -> Result<Self> {
         let ph = PackedHead::open(dir, head).map_err(|e| anyhow::anyhow!("{e}"))?;
         check_manifest_against_layout(&ph.manifest, lay, head)?;
@@ -62,6 +67,9 @@ impl HeadFile {
             total_records: rows.total_records,
         })
     }
+    #[cfg(windows)]
+    pub fn fd(&self) -> i32 { unreachable!("HeadFile::open requires Linux") }
+    #[cfg(unix)]
     pub fn fd(&self) -> i32 { self.file.as_raw_fd() }
     /// Absolute file offset of record `rec`.
     #[inline]

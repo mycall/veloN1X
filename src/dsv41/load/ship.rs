@@ -183,7 +183,7 @@ mod tests {
             for name in ["layers.2.ffn.experts.5.w1.trellis", "layers.2.ffn.experts.5.w2.trellis", "layers.2.ffn.experts.5.w1.svh", "layers.2.ffn.experts.5.w2.suh"] {
                 let ei = c.entries.iter().position(|e| e.name == name).unwrap();
                 let e = &c.entries[ei];
-                let full = { let mut v = vec![0u8; e.bytes as usize]; use std::os::unix::fs::FileExt; std::fs::File::open(dir.join(&c.files[e.file as usize])).unwrap().read_exact_at(&mut v, e.offset).unwrap(); v };
+                let full = { let mut v = vec![0u8; e.bytes as usize]; use crate::positioned_io::FileExt; std::fs::File::open(dir.join(&c.files[e.file as usize])).unwrap().read_exact_at(&mut v, e.offset).unwrap(); v };
                 let mut parts = Vec::new();
                 for s in &sels {
                     let h = s.holds.iter().find(|h| h.entry as usize == ei).expect("held");

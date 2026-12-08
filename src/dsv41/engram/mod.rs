@@ -22,7 +22,12 @@ mod golden_tests;
 mod cross_tests;
 
 // ---- ENGb: packed tables on disk (packer, manifest, reader locator, read benchmark) ----
+#[cfg(target_os = "linux")]
 pub mod iobench;
+#[cfg(windows)]
+pub mod iobench {
+    pub fn run_cli(_: &[String]) -> anyhow::Result<()> { anyhow::bail!("Engram io_uring benchmark requires Linux") }
+}
 pub mod manifest;
 pub mod pack;
 pub mod source;

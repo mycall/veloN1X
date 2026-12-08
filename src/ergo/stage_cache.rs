@@ -16,6 +16,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+#[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -122,6 +123,9 @@ pub fn fnv1a_64(data: &[u8]) -> u64 {
 }
 
 /// Check available free bytes on the filesystem containing `dir`.
+#[cfg(windows)]
+pub fn available_bytes(dir: &Path) -> u64 { crate::n1x::disk_free(dir).unwrap_or(0) }
+#[cfg(target_os = "linux")]
 pub fn available_bytes(dir: &Path) -> u64 {
     let mut probe = if dir.exists() {
         dir.to_path_buf()
@@ -160,6 +164,7 @@ pub struct StageWriter {
     key: StageKey,
     entries: Vec<StageBlobDesc>,
     w: Option<BufWriter<File>>,
+    #[cfg(target_os = "linux")]
     fd: i32,
     written: u64,
     last_evict: u64,
@@ -173,6 +178,7 @@ impl StageWriter {
         }
         let tmp = path.with_extension(format!("stg.{}.tmp", std::process::id()));
         let file = File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        #[cfg(target_os = "linux")]
         let fd = file.as_raw_fd();
         let mut w = BufWriter::with_capacity(4 << 20, file);
         w.write_all(STAGE_MAGIC)?;
@@ -184,6 +190,7 @@ impl StageWriter {
             key: key.clone(),
             entries: Vec::new(),
             w: Some(w),
+            #[cfg(target_os = "linux")]
             fd,
             written: HEADER_BYTES,
             last_evict: 0,
@@ -202,6 +209,7 @@ impl StageWriter {
         self.written += data.len() as u64;
         if self.written - self.last_evict >= FADVISE_CHUNK {
             w.flush()?;
+            #[cfg(target_os = "linux")]
             unsafe {
                 libc::posix_fadvise(
                     self.fd,
@@ -242,6 +250,7 @@ impl StageWriter {
         w.write_all(STAGE_END)?;
         self.written += (hdr_json.len() + 16) as u64;
         w.flush()?;
+        #[cfg(target_os = "linux")]
         unsafe {
             libc::posix_fadvise(self.fd, 0, 0, libc::POSIX_FADV_DONTNEED);
         }
@@ -313,7 +322,9 @@ impl StageReader {
 
         // Rewind to first blob and enable sequential readahead
         file.seek(SeekFrom::Start(HEADER_BYTES))?;
+        #[cfg(target_os = "linux")]
         let fd = file.as_raw_fd();
+        #[cfg(target_os = "linux")]
         unsafe {
             libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_SEQUENTIAL);
         }
@@ -340,7 +351,9 @@ impl StageReader {
         self.cursor += 1;
         self.bytes_read += desc.byte_len;
         if self.bytes_read - self.last_evict >= FADVISE_CHUNK {
+            #[cfg(target_os = "linux")]
             let fd = self.file.as_raw_fd();
+            #[cfg(target_os = "linux")]
             unsafe {
                 libc::posix_fadvise(
                     fd,
@@ -376,7 +389,9 @@ impl StageReader {
 
     pub fn finish(self) -> Result<()> {
         ensure!(self.cursor == self.manifest.entries.len(), "stage unconsumed blobs remain");
+        #[cfg(target_os = "linux")]
         let fd = self.file.as_raw_fd();
+        #[cfg(target_os = "linux")]
         unsafe {
             libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
         }

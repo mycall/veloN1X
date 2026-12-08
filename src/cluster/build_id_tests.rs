@@ -19,7 +19,7 @@
         while let Some(d) = stack.pop() {
             for e in std::fs::read_dir(&d).unwrap().flatten() {
                 let p = e.path();
-                let rel = p.strip_prefix(&root).unwrap().to_string_lossy().to_string();
+                let rel = p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
                 if p.is_dir() {
                     if rel != "src/bin" && rel != "src/ptx" { stack.push(p); }
                 } else if p.is_file() && p.extension().map_or(false, |x| x == "rs") {
@@ -87,6 +87,14 @@
                     // a literal path is the only spelling in the tree; anything else (concat!, a macro
                     // variable) is reported, because this test could not say what it pulls in
                     let rest = text[at..].trim_start();
+                    // A PTX embed names a build-generated directory and a literal module filename.
+                    // Resolve that spelling to the same manifest key used for a relative embed.
+                    let generated = if src == "src/ptx_embed.rs" && mac == "include_str!(" {
+                        rest.strip_prefix(r#"concat!(env!("VELO_PTX_DIR"), "/"#)
+                            .and_then(|r| r.split_once(r#""))"#))
+                            .map(|(name, _)| format!("\"ptx/{name}\""))
+                    } else { None };
+                    let rest = generated.as_deref().unwrap_or(rest);
                     let Some(lit) = rest.strip_prefix('"').and_then(|r| r.split('"').next()) else {
                         bad.push(format!("{src}: a non-literal {mac}..) the test cannot resolve: {:?}", rest.chars().take(40).collect::<String>()));
                         continue;

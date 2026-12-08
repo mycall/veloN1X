@@ -1301,7 +1301,7 @@ pub fn probe(dir: &Path, worlds: &[usize], deals: &[String], tmp: &Path) -> Resu
                     let path = d.join(&f.logical);
                     std::fs::create_dir_all(path.parent().unwrap())?;
                     match &f.src {
-                        PlanSrc::Whole(src) => std::os::unix::fs::symlink(src, &path)?,
+                        PlanSrc::Whole(src) => crate::positioned_io::symlink_file(src, &path)?,
                         PlanSrc::Bytes(b) => std::fs::write(&path, b)?,
                         PlanSrc::Generated(g) => { let fh = std::fs::File::create(&path)?; fh.set_len(g.size())?; } // sparse: never read here
                         PlanSrc::Segment(ps) => {
@@ -1445,6 +1445,9 @@ fn head_cache_root() -> PathBuf {
         .join("head-rank0")
 }
 
+#[cfg(windows)]
+fn head_cache_free_bytes(p: &Path) -> Option<u64> { crate::n1x::disk_free(p).ok() }
+#[cfg(target_os = "linux")]
 fn head_cache_free_bytes(p: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let mut q = p.to_path_buf();
@@ -1576,7 +1579,7 @@ pub fn stage_head_rank0(dir: &Path, world: usize, deal: &str, mode: HeadCacheMod
             PlanSrc::Whole(src) => {
                 let _ = std::fs::remove_file(&dst);
                 let real = std::fs::canonicalize(src).unwrap_or_else(|_| src.clone());
-                if std::os::unix::fs::symlink(&real, &dst).is_err() {
+                if crate::positioned_io::symlink_file(&real, &dst).is_err() {
                     if let Err(e) = std::fs::copy(&real, &dst) {
                         crate::boot_report::notice(&format!("head-shard-cache skipped (copy {}): {e}", f.logical));
                         return None;

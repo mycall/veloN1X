@@ -106,7 +106,7 @@ impl GpuModel {
                 ple.table = PleTable::Bf16Ssd(ssd);
             }
         } else {
-            use std::os::unix::fs::FileExt;
+            use crate::positioned_io::FileExt;
             let total = meta.total_rows * meta.record_bytes;
             let buf = dev.alloc_zeros::<u8>(total)?;
             let mut off = 0usize;

@@ -135,7 +135,7 @@ type ParamInfoFn = unsafe extern "C" fn(sys::CUfunction, usize, *mut usize, *mut
 /// without them only degrades the inertness check (argument bytes unhashed), never the binary.
 fn driver_sym(name: &str) -> Option<usize> {
     let c = std::ffi::CString::new(name).ok()?;
-    let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c.as_ptr()) };
+    let p = unsafe { crate::positioned_io::cuda_symbol(c.as_ptr()) };
     if p.is_null() { None } else { Some(p as usize) }
 }
 fn kparams_fn() -> Option<GetKParamsFn> {

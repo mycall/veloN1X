@@ -18,7 +18,7 @@
 use super::csf;
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::HashMap;
-use std::os::unix::fs::FileExt;
+use crate::positioned_io::FileExt;
 use std::path::{Path, PathBuf};
 
 /// One tensor's location and type inside the pack.

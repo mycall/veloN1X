@@ -21,6 +21,10 @@ pub fn looks_like_repo_id(s: &str) -> bool {
     if s.is_empty() || s.starts_with('.') || s.starts_with('/') || s.starts_with('~') {
         return false;
     }
+    #[cfg(windows)]
+    if s.contains('\\') || matches!(Path::new(s).components().next(), Some(std::path::Component::Prefix(_))) {
+        return false;
+    }
     // Exactly one "/" in the middle (org/model or user/model); more than one is a path.
     let parts: Vec<&str> = s.split('/').collect();
     parts.len() <= 2 && !s.ends_with('/') && !parts.iter().any(|p| p.is_empty())
@@ -80,6 +84,9 @@ directory itself",
 }
 
 fn dirs_home() -> PathBuf {
+    #[cfg(windows)]
+    { std::env::home_dir().unwrap_or_default() }
+    #[cfg(unix)]
     std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("/root"))
 }
 
@@ -91,6 +98,10 @@ mod tests {
     fn repo_id_shapes() {
         assert!(looks_like_repo_id("doth4580/Qwen3.8-Flash-Next-EXL3-3.05bpw"));
         assert!(looks_like_repo_id("gpt2"));
+        #[cfg(windows)]
+        for path in [r"C:\models\pack", "C:/pack", r"\\server\share", r"models\pack"] {
+            assert!(!looks_like_repo_id(path), "{path}");
+        }
         assert!(!looks_like_repo_id("/path/to/models/pack"));
         assert!(!looks_like_repo_id("./local/pack"));
         assert!(!looks_like_repo_id("~/models/pack"));

@@ -282,7 +282,7 @@ pub(crate) fn ple_auto_headroom(width: usize) -> u64 {
 
 /// Read every shard's data section into host memory (8 threads).
 pub(super) fn ple_read_table(shards: &[std::fs::File], data_off: &[u64], per: usize) -> Result<Vec<Vec<u8>>> {
-    use std::os::unix::fs::FileExt;
+    use crate::positioned_io::FileExt;
     let n = shards.len();
     let mut out: Vec<Vec<u8>> = (0..n).map(|_| Vec::new()).collect();
     let chunks: Vec<(usize, &mut Vec<u8>)> = out.iter_mut().enumerate().collect();
@@ -639,6 +639,9 @@ impl PleDev {
     /// own drive round trip (TP=1 posture, table on SSD: ~128 preads per verify round were ~2.5 ms of host time
     /// with the GPU idle). Advisory only: errors are ignored, nothing is read here, the bytes `fetch_row` returns are
     /// unchanged. No-op for the RAM-resident table.
+    #[cfg(windows)]
+    pub(super) fn prefetch_rows(&self, uids: &[i64]) { let _ = uids; }
+    #[cfg(target_os = "linux")]
     pub(super) fn prefetch_rows(&self, uids: &[i64]) {
         if self.ram.get().is_some() { return; }
         use std::os::unix::io::AsRawFd;
@@ -697,7 +700,7 @@ impl PleDev {
         };
         let nt = (reqs.len() / 256).clamp(1, 16);
         std::thread::spawn(move || {
-            use std::os::unix::fs::FileExt;
+            use crate::positioned_io::FileExt;
             let per = reqs.len().div_ceil(nt).max(1);
             std::thread::scope(|sc| {
                 for part in reqs.chunks(per) {
@@ -739,7 +742,7 @@ impl PleDev {
 
     /// One 102-byte trellis row (RAM table or pread) — the pre-WP05 fetch, unchanged.
     fn fetch_row(&self, uid: i64, raw: &mut [u8; PLE_ROW_MAX]) -> Result<()> {
-        use std::os::unix::fs::FileExt;
+        use crate::positioned_io::FileExt;
         let rb = self.row_bytes;
         let shard = (uid / self.rows_per_shard) as usize;
         let local = (uid - shard as i64 * self.rows_per_shard) as u64;

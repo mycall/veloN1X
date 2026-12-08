@@ -120,6 +120,9 @@ pub fn detect_big_cores() -> Option<BigCores> {
 }
 
 /// The calling thread's current affinity mask.
+#[cfg(windows)]
+pub fn current_thread_affinity() -> Result<Vec<usize>> { anyhow::bail!("Thread affinity probing requires Linux") }
+#[cfg(target_os = "linux")]
 pub fn current_thread_affinity() -> Result<Vec<usize>> {
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
@@ -130,6 +133,9 @@ pub fn current_thread_affinity() -> Result<Vec<usize>> {
 }
 
 /// Pin the CALLING thread (Linux: pid 0 = this thread) to `cpus` and verify the read-back.
+#[cfg(windows)]
+pub fn pin_current_thread(cpus: &[usize]) -> Result<()> { anyhow::bail!("Explicit CPU pinning {cpus:?} requires Linux") }
+#[cfg(target_os = "linux")]
 pub fn pin_current_thread(cpus: &[usize]) -> Result<()> {
     anyhow::ensure!(!cpus.is_empty(), "empty cpu set");
     unsafe {

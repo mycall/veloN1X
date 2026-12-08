@@ -29,7 +29,7 @@ use crate::dsv41::gpu::engram as ge;
 use crate::opts;
 use anyhow::{anyhow, bail, Context, Result};
 use cudarc::driver::{CudaDevice, CudaSlice, DevicePtr};
-use std::os::unix::fs::FileExt;
+use crate::positioned_io::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

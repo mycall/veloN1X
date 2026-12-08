@@ -18,6 +18,7 @@ use cudarc::driver::{sys, CudaDevice, CudaSlice, DevicePtr, DeviceRepr, DeviceSl
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
@@ -66,6 +67,9 @@ pub fn cache_dir() -> PathBuf {
 }
 
 /// Available bytes on the filesystem containing `dir` (walking up until an existing parent).
+#[cfg(windows)]
+pub fn free_space_bytes(dir: &Path) -> Option<u64> { crate::n1x::disk_free(dir).ok() }
+#[cfg(target_os = "linux")]
 pub fn free_space_bytes(dir: &Path) -> Option<u64> {
     use std::ffi::CString;
     let mut cur = dir.to_path_buf();
@@ -430,6 +434,7 @@ impl StageReader {
         }
         let total_payload = env.total_payload_bytes;
         let reader = std::thread::spawn(move || {
+            #[cfg(unix)]
             let fd = io_file.as_raw_fd();
             let aligned_off = if used_direct {
                 payload_start & !((DIRECT_ALIGN as u64) - 1)
@@ -452,31 +457,24 @@ impl StageReader {
                 };
                 let mut got = 0usize;
                 while got < raw_req {
-                    let n = unsafe {
-                        libc::pread(
-                            fd,
-                            buf.as_mut_ptr().add(got) as *mut libc::c_void,
-                            req_len - got,
-                            (file_pos + got as u64) as i64,
-                        )
-                    };
-                    if n < 0 {
-                        let err = std::io::Error::last_os_error();
-                        if err.kind() == std::io::ErrorKind::Interrupted {
-                            continue;
+                    let dst = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().add(got), req_len - got) };
+                    let n = match crate::positioned_io::FileExt::read_at(&io_file, dst, file_pos + got as u64) {
+                        Ok(n) => n,
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(err) => {
+                            let _ = full_tx.send(Err(anyhow::anyhow!(
+                                "stage_cache read ({req_len} B @ {file_pos}, direct={used_direct}): {err}"
+                            )));
+                            return;
                         }
-                        let _ = full_tx.send(Err(anyhow::anyhow!(
-                            "stage_cache pread ({req_len} B @ {file_pos}, direct={used_direct}): {err}"
-                        )));
-                        return;
-                    }
+                    };
                     if n == 0 {
                         let _ = full_tx.send(Err(anyhow::anyhow!(
                             "stage_cache unexpected EOF at {file_pos} + {got} (need {raw_req})"
                         )));
                         return;
                     }
-                    got += n as usize;
+                    got += n;
                 }
                 file_pos += got as u64;
                 rem -= need as u64;

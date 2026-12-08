@@ -329,6 +329,7 @@ impl RankSrc {
         }
         drop(raw);
         // Return transient host packing buffers to the OS on unified-memory GB10 before the next layer loads.
+        #[cfg(target_os = "linux")]
         unsafe { libc::malloc_trim(0); }
         let fmt = fmt.context("native expert format")?;
         let sh13 = if geom.is_whole() { Shard::Whole } else { Shard::Out(i0 as u64..(i0 + ns) as u64) };

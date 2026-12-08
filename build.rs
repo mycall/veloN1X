@@ -22,7 +22,20 @@ fn main() {
     println!("cargo:rustc-link-lib=cuda");
     println!("cargo:rustc-link-lib=cudart");
 
-    let cuda_home = std::env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda".to_string());
+    let windows_arm64 = std::env::var("TARGET").as_deref() == Ok("aarch64-pc-windows-msvc");
+    let cuda_home = if windows_arm64 {
+        println!("cargo:rerun-if-env-changed=CUDA_PATH");
+        let root = std::env::var("CUDA_PATH").expect("Windows ARM64 requires CUDA_PATH");
+        println!("cargo:rustc-link-search=native={root}/lib/arm64");
+        println!("cargo:rerun-if-changed=native/n1x_budget.cpp");
+        cc::Build::new().cpp(true).file("native/n1x_budget.cpp")
+            .include(format!("{root}/include")).compile("n1x_budget");
+        println!("cargo:rustc-link-lib=dxgi");
+        println!("cargo:rustc-link-lib=psapi");
+        root
+    } else {
+        std::env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda".to_string())
+    };
     println!("cargo:include={}/include", cuda_home);
 
     // ---- TP=2 comm transport shim (native/net_shim.c): flat C ABI over libibverbs + cudaHostAlloc ----
@@ -32,19 +45,26 @@ fn main() {
     // SPLIT1 Wave 3: net_shim.c is include-split (`native/net_shim/*.inc`, one translation unit).
     for f in net_shim_sections() { println!("cargo:rerun-if-changed={f}"); }
     println!("cargo:rerun-if-changed=native/tp_doorbell.h");
-    cc::Build::new()
+    if !windows_arm64 {
+        cc::Build::new()
         .file("native/net_shim.c")
         .include("native")
         .include(format!("{cuda_home}/include"))
         .flag("-O3")
         .warnings(false)
         .compile("net_shim");
-    println!("cargo:rustc-link-lib=ibverbs");
-    println!("cargo:rustc-link-lib=mlx5");
+        println!("cargo:rustc-link-lib=ibverbs");
+        println!("cargo:rustc-link-lib=mlx5");
+    }
 
-    let nvcc = PathBuf::from(&cuda_home).join("bin/nvcc");
+    let nvcc = PathBuf::from(&cuda_home).join(if windows_arm64 { "bin/nvcc.exe" } else { "bin/nvcc" });
     let kernel_dir = PathBuf::from("kernels");
-    let out_dir = PathBuf::from("src/ptx");
+    let out_dir = if windows_arm64 {
+        PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("ptx")
+    } else {
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("src/ptx")
+    };
+    println!("cargo:rustc-env=VELO_PTX_DIR={}", out_dir.display());
     let _ = std::fs::create_dir_all(&out_dir);
 
     // Exactly the modules gpu.rs loads. If you add a load_ptx, add it here.
@@ -380,6 +400,7 @@ fn main() {
             }
         }
     }
+    if windows_arm64 { src_files.push("native/n1x_budget.cpp".into()); }
     for f in ["native/net_shim.c", "Cargo.lock", "Cargo.toml", "build.rs"] {
         src_files.push(f.to_string());
     }
@@ -432,6 +453,7 @@ fn main() {
     println!("cargo:rustc-env=EMBEDDED_PTX_MANIFEST={}", manifest.join(";"));
 
     if !nvcc.exists() {
+        assert!(!windows_arm64, "Native N1X builds require nvcc at {}", nvcc.display());
         // No nvcc: the only buildable path is off the src/ptx/*.ptx a PREVIOUS build left in the
         // tree (nothing is checked in; .gitignore has *.ptx). Since EMB1 embeds those bytes, that
         // bakes possibly-stale kernels into the binary -- the KERNEL_BUILD_ID handshake refuses
@@ -465,6 +487,7 @@ fn main() {
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
+    let windows_flags = ["--use-local-env", "--std=c++17", "-Xcompiler=/Zc:preprocessor", "-Xcompiler=/Zc:__cplusplus"];
     let doorbell_bytes = std::fs::read("native/tp_doorbell.h").unwrap_or_default();
     let build_id_u64 = u64::from_str_radix(&build_id, 16).expect("build_id hex");
 
@@ -490,6 +513,10 @@ fn main() {
                 mh = mh.wrapping_mul(0x0000_0100_0000_01b3);
             }
         };
+        if windows_arm64 {
+            mix(b"aarch64-pc-windows-msvc --default-stream=per-thread --ptx -O3");
+            for flag in windows_flags { mix(flag.as_bytes()); }
+        }
         mix(arch.as_bytes());
         for f in extra { mix(f.as_bytes()); }
         mix(nvcc_ver.as_bytes());
@@ -571,6 +598,7 @@ fn main() {
                 // Compile Path C: run nvcc into a temp file then rename atomically so interrupted builds never leave truncated PTX.
                 let tmp = out_dir.join(format!("{}.tmp.{}.ptx", job.dst_name, std::process::id()));
                 let mut cmd = Command::new(&nvcc);
+                if windows_arm64 { cmd.args(windows_flags); }
                 cmd.args([
                     &format!("--gpu-architecture={}", job.arch),
                     "--ptx",
@@ -595,11 +623,11 @@ fn main() {
                     Ok(out) => {
                         let _ = std::fs::remove_file(&tmp);
                         errors.lock().unwrap().push(format!(
-                            "nvcc failed on {} ({:?}) -- the build must NOT proceed on stale {}:\n{}",
+                            "nvcc failed on {} ({:?}) -- the build must NOT proceed on stale {}:\n{}{}",
                             src.display(),
                             job.extra,
                             dst.display(),
-                            String::from_utf8_lossy(&out.stderr)
+                            String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)
                         ));
                     }
                     Err(e) => {

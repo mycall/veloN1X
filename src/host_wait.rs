@@ -204,6 +204,7 @@ fn wait_impl(loc: &'static std::panic::Location<'static>, query: impl Fn() -> CU
     let mut early = false;
     if let Some(p) = pred.filter(|p| *p >= SLEEP_MIN) {
         let wake_at = p - MARGIN;
+        #[cfg(target_os = "linux")]
         if !SLACK_SET.with(|c| c.replace(true)) {
             // 1 µs timer slack for this thread (the default 50 µs would make every slice overshoot).
             unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1000 as libc::c_ulong, 0, 0, 0) };
@@ -227,6 +228,7 @@ fn wait_impl(loc: &'static std::panic::Location<'static>, query: impl Fn() -> CU
     // spun the last 300 us of every wait). Same completion contract: the stream has drained (or its sticky
     // error is returned) when this returns.
     let r = if early { CUresult::CUDA_SUCCESS } else {
+        #[cfg(target_os = "linux")]
         if !SLACK_SET.with(|c| c.replace(true)) {
             unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1000 as libc::c_ulong, 0, 0, 0) };
         }
@@ -274,6 +276,9 @@ pub fn probe(args: &[String]) -> anyhow::Result<()> {
     let buf = dev.alloc_zeros::<u8>(max)?;
     use cudarc::driver::DevicePtr;
     let ptr = *buf.device_ptr();
+    #[cfg(windows)]
+    let thread_cpu = crate::n1x::thread_cpu_ms;
+    #[cfg(target_os = "linux")]
     let thread_cpu = || {
         let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };

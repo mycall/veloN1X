@@ -193,6 +193,15 @@ pub(super) fn build_serve(args: &[String], model_dir: &str, tp: Option<crate::ex
         };
         let mode = match crate::opts::var(crate::opt!("ple-ram")).as_deref() { Ok("on") | Ok("ram") => "ram", Ok("off") | Ok("ssd") => "ssd", _ => "auto" };
         let world = tp_world.max(1) as usize;
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        {
+            anyhow::ensure!(world == 1 && crate::fp4l::pack::is_fp4l_dir(std::path::Path::new(model_dir)),
+                            "the native N1X server requires a single-device FP4-Local pack");
+            let parts = fit_parts(model_dir, max_pos, 1, true, kvb, wp16_gb)
+                .ok_or_else(|| anyhow::anyhow!("cannot estimate FP4-Local memory from the shard headers"))?;
+            crate::n1x::check_fp4l_fit(model_dir, parts, width, mode)?;
+        }
+        #[cfg(not(all(windows, target_arch = "aarch64")))]
         if let Some(parts) = fit_parts(model_dir, max_pos, world, tp_rank.map_or(true, |r| r == 0), kvb, wp16_gb) {
             let avail = std::fs::read_to_string("/proc/meminfo").ok()
                 .and_then(|m| m.lines().find(|l| l.starts_with("MemAvailable:"))

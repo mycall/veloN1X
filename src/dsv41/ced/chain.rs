@@ -27,7 +27,7 @@ use crate::dsv41::fwd::layer::{bytemuck_u16, HC_DIM};
 use crate::dsv41::fwd::weights::{load_layer, LayerW, Pack};
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
-use std::os::unix::fs::FileExt;
+use crate::positioned_io::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 

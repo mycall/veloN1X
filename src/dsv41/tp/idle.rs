@@ -23,6 +23,7 @@
 use anyhow::{bail, Result};
 use std::io::{Read, Write};
 use std::net::TcpStream;
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -231,6 +232,9 @@ impl Idle {
 
     /// The head, on an idle tick while parked: a node that closed its control stream (EOF / reset) or wrote to it (a node
     /// writes there only to report a failure) is gone. None = every node looks alive.
+    #[cfg(windows)]
+    pub fn node_gone(&self) -> Option<String> { Some("Distributed serving requires Linux".into()) }
+    #[cfg(target_os = "linux")]
     pub fn node_gone(&self) -> Option<String> {
         let Side::Head(h) = &self.side else { return None };
         let g = lock(h);
@@ -277,6 +281,9 @@ fn wait_byte<R: Read>(s: &mut R) -> Result<()> {
 }
 
 /// TCP keep-alive on a control stream: a peer box that lost power is noticed in ~11 s (5 s idle, then 3 probes 2 s apart).
+#[cfg(windows)]
+fn keepalive(s: &TcpStream) { let _ = s; }
+#[cfg(target_os = "linux")]
 fn keepalive(s: &TcpStream) {
     let fd = s.as_raw_fd();
     let set = |lvl: i32, opt: i32, v: i32| unsafe { libc::setsockopt(fd, lvl, opt, &v as *const i32 as *const libc::c_void, std::mem::size_of::<i32>() as libc::socklen_t) };

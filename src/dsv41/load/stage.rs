@@ -61,6 +61,9 @@ fn root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into())).join(".cache/gb10_tp")).join("dsv41-load")
 }
 
+#[cfg(windows)]
+fn free_bytes(p: &Path) -> Option<u64> { crate::n1x::disk_free(p).ok() }
+#[cfg(target_os = "linux")]
 fn free_bytes(p: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let mut q = p.to_path_buf();

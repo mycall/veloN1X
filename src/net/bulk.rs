@@ -275,7 +275,7 @@ struct BulkCtx {
     _private: [u8; 0],
 }
 
-extern "C" {
+transport_api! {
     fn bulk_open(
         dev_name: *const c_char,
         gid_idx: c_int,
@@ -317,6 +317,7 @@ impl Drop for BulkLink {
 impl BulkLink {
     /// Open a local bulk RDMA endpoint on `dev_name` / `gid_idx`.
     pub fn open(dev_name: &str, gid_idx: i32) -> Result<(Self, BulkEndpoint)> {
+        ensure!(!cfg!(windows), "Bulk RDMA requires Linux");
         let cdev = CString::new(dev_name).context("bulk RDMA device name")?;
         let mut ep = BulkEndpoint::default();
         let ctx = unsafe { bulk_open(cdev.as_ptr(), gid_idx as c_int, BULK_CHUNK_BYTES, BULK_SLOTS, &mut ep) };

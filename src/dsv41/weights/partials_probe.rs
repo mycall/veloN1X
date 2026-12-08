@@ -21,7 +21,7 @@ use crate::dsv41::fwd::weights::{load_layer, LayerW, Pack};
 use crate::dsv41::weights::{Accum, BackendKind, DenseWeight, DevPtr, DevTensor, MoeWeight, Route, Scratch, Shard};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::HashMap;
-use std::os::unix::fs::FileExt;
+use crate::positioned_io::FileExt;
 use std::path::Path;
 
 const WORLDS: [usize; 4] = [1, 2, 4, 8];

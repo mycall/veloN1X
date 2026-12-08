@@ -511,7 +511,7 @@ pub(crate) fn ple_fx_decode(raw: &[u8], gs: f32, out: &mut [u16]) {
 
 /// `--ple-ram ram` for the FP4L table: every shard's rows interleaved as 90-B records in RAM.
 pub(crate) fn ple_fx_ram(files: &[std::fs::File], fx: &PleFx, rows: i64) -> Result<Vec<Vec<u8>>> {
-    use std::os::unix::fs::FileExt;
+    use crate::positioned_io::FileExt;
     let rows = rows as usize;
     // BASICS (owner 2026-11-02): the table read as a percentage at the normal level
     let prog = crate::boot_report::Progress::new("loading the n-gram table into RAM", (files.len() * rows * PLE_FX_ROW) as u64,

@@ -557,6 +557,10 @@ fn chunk_path(dir: &Path, seq: u64) -> PathBuf {
     dir.join(format!("{seq:016x}.ids"))
 }
 
+#[cfg(windows)]
+fn open_0600(_: &Path, _: bool, _: bool) -> std::io::Result<std::fs::File> { Err(std::io::ErrorKind::Unsupported.into()) }
+
+#[cfg(unix)]
 fn open_0600(path: &Path, create_new: bool, append: bool) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut o = std::fs::OpenOptions::new();
@@ -583,7 +587,11 @@ impl CopyRecord {
         let mut notes = OpenNotes::default();
         let Some(dir) = o.dir.clone() else { return (r, notes) };
         let note = |n: &mut OpenNotes, f: Fallback, line: String| { n.fallbacks.push(f); n.lines.push(line); };
-        if let Err(e) = { use std::os::unix::fs::DirBuilderExt; std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir) } {
+        #[cfg(unix)]
+        let created = { use std::os::unix::fs::DirBuilderExt; std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir) };
+        #[cfg(windows)]
+        let created: std::io::Result<()> = Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "private on-disk copy records require Unix"));
+        if let Err(e) = created {
             note(&mut notes, Fallback::Dir, format!("cannot make the record directory {}: {e}; the record lives in memory for this run", dir.display()));
             return (r, notes);
         }

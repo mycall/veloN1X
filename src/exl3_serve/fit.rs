@@ -197,6 +197,8 @@ pub fn fit_parts(model_dir: &str, max_pos: usize, world: usize, head: bool, kv_b
     let share = if dir.join("gb10_shard.json").is_file() { 1 } else { world.max(1) as u64 };
     // FP4L: the n-gram table and the tower live INSIDE the shards; size them from the tensor headers
     let fp4l = crate::fp4l::fit_bytes(dir);
+    #[cfg(windows)]
+    if fp4l.is_none() && crate::fp4l::pack::is_fp4l_dir(dir) { return None; }
     let mut weights = match fp4l { Some((d, _, _)) => d / share, None => shards / share };
     if head { weights += match fp4l { Some((_, _, tw)) => tw, None => size("vision_tower_bf16.safetensors") }; }
     let mut table: u64 = match fp4l { Some((_, t, _)) => t, None => ngram.iter().map(|f| size(f)).sum() };

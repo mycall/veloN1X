@@ -7,7 +7,7 @@
 
 use anyhow::{ensure, Context, Result};
 use std::fs::File;
-use std::os::unix::fs::FileExt;
+use crate::positioned_io::FileExt;
 use std::path::{Path, PathBuf};
 
 pub const PWV5_MAGIC: u32 = 0x3556_5750; // "PWV5"

@@ -153,14 +153,11 @@ impl ShardReader {
 
     /// Open a shard, tell the kernel its reads are sequential, and start its reader thread.
     fn open_shard(&self, shard: &str, what: &str) -> anyhow::Result<std::sync::Arc<ShardPf>> {
-        let path = if shard.starts_with('/') || self.dir.is_empty() {
-            shard.to_string()
-        } else {
-            format!("{}/{}", self.dir, shard)
-        };
+        let path = std::path::Path::new(&self.dir).join(shard);
         let file = std::fs::File::open(&path)
-            .with_context(|| format!("open {path} for {what}"))?;
+            .with_context(|| format!("open {} for {what}", path.display()))?;
         let len = file.metadata()?.len();
+        #[cfg(target_os = "linux")]
         unsafe {
             use std::os::unix::io::AsRawFd;
             libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
@@ -171,6 +168,7 @@ impl ShardReader {
             min_pos: std::sync::atomic::AtomicU64::new(u64::MAX),
             bytes_read: std::sync::atomic::AtomicU64::new(0),
         });
+        #[cfg(target_os = "linux")]
         if len > PREFETCH_START {
             if let Ok(file) = pf.file.try_clone() {
                 let stop = self.stop.clone();
@@ -250,7 +248,7 @@ impl ShardReader {
     /// Read `dst.len()` raw bytes from `shard` at `offset` directly into `dst`.
     pub fn read_exact_into(&self, dst: &mut [u8], shard: &str, offset: u64, what: &str) -> anyhow::Result<()> {
         if dst.is_empty() { return Ok(()); }
-        use std::os::unix::fs::FileExt;
+        use crate::positioned_io::FileExt;
         let pf = self.shard(shard, what)?;
         pf.file.read_exact_at(dst, offset)
             .with_context(|| format!("read {} B @{offset} of {shard} for {what}", dst.len()))?;

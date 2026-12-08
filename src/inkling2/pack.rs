@@ -19,7 +19,7 @@ use super::config::Inkling2Config;
 use crate::fp4l::pack::{e4m3, Dt, StDir, TRef, E2M1};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::{BTreeMap, HashMap};
-use std::os::unix::fs::FileExt;
+use crate::positioned_io::FileExt;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

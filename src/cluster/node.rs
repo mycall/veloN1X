@@ -96,7 +96,7 @@ pub(super) fn assemble_model_dir(model_id: &str, artifacts: &[Artifact]) -> Resu
         let link = dir.join(&a.logical);
         if let Some(parent) = link.parent() { std::fs::create_dir_all(parent)?; }
         let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink(blob_path(&a.hash), &link)
+        crate::positioned_io::symlink_file(blob_path(&a.hash), &link)
             .with_context(|| format!("symlink {}", a.logical))?;
     }
     // B32: the dir mirrors THIS manifest — a link left from an earlier sync of the same id (another plan
@@ -128,7 +128,7 @@ fn adopt_staged(artifacts: &[Artifact]) -> usize {
         let dst = blob_path(&a.hash);
         if let Some(parent) = dst.parent() { let _ = std::fs::create_dir_all(parent); }
         let _ = std::fs::remove_file(&dst); // a dangling link from an earlier adoption
-        if std::fs::hard_link(&p, &dst).or_else(|_| std::os::unix::fs::symlink(&p, &dst)).is_ok() { n += 1; }
+        if std::fs::hard_link(&p, &dst).or_else(|_| crate::positioned_io::symlink_file(&p, &dst)).is_ok() { n += 1; }
     }
     n
 }

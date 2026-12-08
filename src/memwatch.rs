@@ -18,6 +18,10 @@ fn t0() -> f64 {
     T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
 }
 
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub fn mem_available_bytes() -> Option<u64> { crate::n1x::host_available() }
+
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 pub fn mem_available_bytes() -> Option<u64> {
     let s = std::fs::read_to_string("/proc/meminfo").ok()?;
     let l = s.lines().find(|l| l.starts_with("MemAvailable:"))?;

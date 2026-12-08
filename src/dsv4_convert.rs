@@ -602,12 +602,14 @@ impl ArtFile {
     /// page-cache pages so 43 × 3.5 GB of reads don't accumulate — critical on GB10's unified
     /// memory (CPU+GPU share 124 GB; the cache + GPU weights would OOM-kill the load otherwise).
     pub fn open(path: &Path) -> Result<Self> {
+        #[cfg(target_os = "linux")]
         use std::os::unix::io::AsRawFd;
         let mut file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
         let mut buf = Vec::new();
         file.read_to_end(&mut buf).with_context(|| format!("read {}", path.display()))?;
         // Drop the just-read pages from the page cache (the Vec holds our working copy).
         // POSIX_FADV_DONTNEED = 4. Errors are non-fatal (best-effort cache hint).
+        #[cfg(target_os = "linux")]
         unsafe { let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED); }
         Ok(Self { buf })
     }

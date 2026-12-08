@@ -66,6 +66,9 @@ pub fn missing_dependencies(c: &crate::dsv41::config::Dsv41Config, layers: &[usi
     out
 }
 
+#[cfg(windows)]
+fn free_bytes(dir: &Path) -> Option<u64> { crate::n1x::disk_free(dir).ok() }
+#[cfg(target_os = "linux")]
 fn free_bytes(dir: &Path) -> Option<u64> {
     let c = std::ffi::CString::new(dir.as_os_str().to_string_lossy().as_bytes()).ok()?;
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };

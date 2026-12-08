@@ -135,6 +135,9 @@ pub(crate) const SHIP_HEADROOM: u64 = 1_000_000_000;
 
 /// Free bytes for an unprivileged writer on the drive that holds `p` (its nearest existing ancestor), None when the
 /// drive cannot be asked.
+#[cfg(windows)]
+fn free_bytes(p: &Path) -> Option<u64> { crate::n1x::disk_free(p).ok() }
+#[cfg(target_os = "linux")]
 fn free_bytes(p: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let mut q = p.to_path_buf();
@@ -1035,6 +1038,7 @@ const NODE_FIRST_FRAME_WAIT: Duration = Duration::from_secs(10);
 /// How long the head waits for the node's `Hello` answer (the node's accept + first-frame check precede it).
 const HEAD_HELLO_WAIT: Duration = Duration::from_secs(60);
 
+#[cfg(target_os = "linux")]
 fn set_sock_i32(fd: i32, level: i32, name: i32, val: i32) -> std::io::Result<()> {
     let r = unsafe {
         libc::setsockopt(fd, level, name, &val as *const i32 as *const libc::c_void, std::mem::size_of::<i32>() as libc::socklen_t)
@@ -1045,6 +1049,9 @@ fn set_sock_i32(fd: i32, level: i32, name: i32, val: i32) -> std::io::Result<()>
 /// TCP keepalive + `TCP_USER_TIMEOUT` on a retained control stream (see the section comment). A read on the
 /// stream then fails with `ETIMEDOUT` within ~60 s of a silent peer host instead of blocking forever, which every
 /// reader already treats as "session over" (the node mirror returns, the child exits, the supervisor re-arms).
+#[cfg(windows)]
+pub(crate) fn harden_control_stream(s: &TcpStream) -> std::io::Result<()> { let _ = s; Err(std::io::ErrorKind::Unsupported.into()) }
+#[cfg(target_os = "linux")]
 pub(crate) fn harden_control_stream(s: &TcpStream) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     let fd = s.as_raw_fd();

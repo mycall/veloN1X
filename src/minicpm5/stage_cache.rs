@@ -2,6 +2,7 @@
 
 use anyhow::{bail, Result};
 use std::fs::File;
+#[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicU8, Ordering};
 

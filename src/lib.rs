@@ -69,6 +69,9 @@ pub mod exl3_bench;
 pub mod exl3_forward;
 pub mod exl3_ngram_embed;
 pub mod fp4l; // FP4L: nvidia/Qwen3.8-Flash-Next-FP4-Local (ModelOpt MXFP8 + NVFP4 csf) on the EXL3 trunk
+pub mod positioned_io;
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub mod n1x;
 // TUNE (PLAN/AUTOTUNE_DESIGN.md): tunable registry + frozen table (re-exported as exl3_forward::tune)
 pub mod exl3_tune;
 pub mod exl3_serve;

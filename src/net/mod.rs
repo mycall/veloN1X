@@ -12,6 +12,30 @@
 //! `hub.rs` (the world>2 hub exchange: `exchange_u32s*`, `HubXport`, `CtxHub`); tests: `hub_mock.rs` (in-memory `HubXport`), `hub_tests.rs`, `tp2race_tests.rs`, `agree16b_tests.rs`, `nway_liveness_tests.rs`.
 
 
+// A single-device Windows build has no verbs library. Keep one set of FFI signatures.
+// Link constructors reject unsupported transports before any data-plane call can run.
+#[cfg(windows)]
+macro_rules! windows_transport {
+    (net_wait_sleeps) => { 0 };
+    (net_proxy_parks) => { 0 };
+    (net_proxy_park_ns) => { 0 };
+    (net_pin_thread) => { -1 };
+    (net_set_abort_fd) => { () };
+    (net_now_ns) => {{
+        static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        ORIGIN.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+    }};
+    ($name:ident) => { unreachable!(concat!(stringify!($name), " requires Linux RDMA")) };
+}
+macro_rules! transport_api {
+    ($( $(#[$attr:meta])* fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?; )*) => {
+        #[cfg(unix)]
+        extern "C" { $( $(#[$attr])* fn $name($($arg: $ty),*) $(-> $ret)?; )* }
+        $( #[cfg(windows)] #[allow(unused_variables)]
+           unsafe fn $name($($arg: $ty),*) $(-> $ret)? { windows_transport!($name) } )*
+    };
+}
+
 pub mod bulk;
 
 use std::ffi::CString;
@@ -23,7 +47,7 @@ pub struct NetCtx {
     _private: [u8; 0],
 }
 
-extern "C" {
+transport_api! {
     /// CLI-1: the transport's options (the shim reads no env) — call before every net_init.
     fn net_set_opts(spin_us: u64, tail_drill: c_int, oneshot: c_int, tp_diag: c_int);
     fn net_set_probe(hold_ms: u32);
@@ -742,6 +766,7 @@ impl TpLink {
 
     pub fn connect(rank: i32, peer_ip: &str, tcp_port: u16, dev: &str, gid_idx: i32,
                    slot_bytes: usize) -> anyhow::Result<Self> {
+        anyhow::ensure!(!cfg!(windows), "Distributed serving requires Linux RDMA");
         push_net_opts();
         // world==2 legacy call: a synthetic 2-entry peer-IP list indexed by rank (peer_ips[1-rank]
         // is the peer — identical to the old single peer_ip). net_init dispatches to the unchanged
@@ -766,6 +791,7 @@ impl TpLink {
     pub fn connect_nway(rank: i32, world: i32, peer_ips: &[IpAddr], tcp_port: u16, dev: &str,
                         gid_idx: i32, slot_bytes: usize) -> anyhow::Result<Self> {
         anyhow::ensure!(world >= 2, "connect_nway: world must be >= 2");
+        anyhow::ensure!(!cfg!(windows), "Distributed serving requires Linux RDMA");
         push_net_opts();
         anyhow::ensure!(peer_ips.len() >= world as usize, "connect_nway: peer_ips too short");
         let dev_c = CString::new(dev)?;
@@ -793,6 +819,7 @@ impl TpLink {
     /// reduces only: XPORT_MIN_BYTES). World 4 only (the shim ignores the request elsewhere, which is refused here).
     pub fn connect_nway_uniform(rank: i32, world: i32, peer_ips: &[IpAddr], tcp_port: u16, dev: &str,
                                 gid_idx: i32, slot_bytes: usize) -> anyhow::Result<Self> {
+        anyhow::ensure!(!cfg!(windows), "Distributed serving requires Linux RDMA");
         anyhow::ensure!((3..=8).contains(&world), "the single-stage reduce ctx requires world in 3..=8 (got {world})");
         unsafe { net_set_oneshot_uniform_once(1) };
         let r = Self::connect_nway(rank, world, peer_ips, tcp_port, dev, gid_idx, slot_bytes);
@@ -990,6 +1017,9 @@ static HEAD_LIVENESS_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::Atomi
 
 /// Node serve paths call this BEFORE `bring_up_node` — the stream must outlive the bring-up
 /// (it always does: it is the session's control channel).
+#[cfg(windows)]
+pub fn set_head_liveness(stream: &std::net::TcpStream) { let _ = stream; }
+#[cfg(target_os = "linux")]
 pub fn set_head_liveness(stream: &std::net::TcpStream) {
     use std::os::unix::io::AsRawFd;
     let fd = stream.as_raw_fd();
