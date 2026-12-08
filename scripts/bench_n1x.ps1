@@ -5,6 +5,7 @@ param(
     [ValidateSet('Ledger','Parity','Power','Context','ContextLimit','All')] [string]$Suite = 'All',
     [ValidateSet(1,2,4,8)] [int]$Clients = 1,
     [ValidateRange(512,262144)] [int]$ContextTokens = 4096,
+    [ValidateRange(0,3)] [int]$FirstBook = 0,
     [ValidateRange(1,20)] [int]$Repetitions = 5,
     [ValidateSet('AC','Battery')] [string]$ExpectedPower,
     [Parameter(Mandatory)] [string]$OutputDirectory
@@ -164,9 +165,10 @@ if ($Suite -eq 'ContextLimit') {
     $sentence=' A log entry.'
     $bodies=@(); $payloads=@(); $keys=@()
     for ($j=0; $j -lt $Clients; $j++) {
-        $key="ORCHID-$(5829+$j)"
+        $book=$FirstBook+$j
+        $key="ORCHID-$(5829+$book)"
         $keys+= $key
-        $intro="Inventory book $j. Read these records and find the vault key."
+        $intro="Inventory book $book. Read these records and find the vault key."
         $middle=" The unique vault key in this book is $key."
         $ending=' Give the exact key first. Then write a detailed 500-word essay explaining how an archive should protect and recover its records.'
         function Count-Prompt($s) {

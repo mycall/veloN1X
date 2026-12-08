@@ -1,6 +1,33 @@
 # Qwen3.8 context limits on native Windows ARM64
 
-## Measured limits at the 8 GB setting
+## Serving context by client count
+
+The maximum-context trials qualify **C1 for latency-tolerant use**. At 262,144 tokens, one client decoded at 34.32 tok/s with the 96 GB carveout and 28.95 tok/s with 8 GB. The first output took 179 and 170 seconds respectively. That prefill delay matters for interactive use.
+
+| Simultaneous clients | Usable long-context limit | Evidence at the tested maximum (96 GB / 8 GB) |
+|---|---|---|
+| C1 | 262,144 tokens, when a roughly three-minute wait for first output is acceptable | 34.32 / 28.95 streamed tok/s |
+| C2 | Unestablished at either carveout | 1.48 / 1.63 aggregate streamed tok/s |
+| C4 | Unestablished at either carveout | 1.98 / 2.29 aggregate streamed tok/s |
+| C8 | Unestablished at either carveout | 3.65 / 4.07 aggregate streamed tok/s across eight clients. Median client decode was 0.96 / 1.02 tok/s. |
+
+The C2, C4 and C8 maxima are excluded from usable serving limits. Subsequent long prefills stalled streams that had already started decoding. Aggregate streamed decode counts all generated tokens after the group's first output and divides by elapsed time through the last stream's completion. This includes the stalls that users experienced. [96 GB stream timings](N1X_CONTEXT_RUNS.csv) · [8 GB stream timings](N1X_8GB_CONTEXT_RUNS.csv)
+
+There is performance evidence for shorter concurrent requests. With DotH on AC, four simultaneous 2,048-token prompts generating 128 tokens each finished in a median 11.735 seconds at 96 GB and 12.848 seconds at 8 GB. That benchmark used three server lanes and included queueing. Establishing a usable **maximum** requires measuring intermediate prompt lengths with the intended lane count, time to first output and per-client decode during overlapping prefills. [Fixed-work measurements](N1X_8GB_AC_WALL.csv)
+
+### Fixed-work C1/C2/C4 scaling
+
+On the 8 GB carveout, the four-lane native server used a 65,536-token configured window and disabled prefix caching. Each width processed the same four prompts per round, each with a distinct key and 128 generated tokens. C1 used four waves, C2 used two, and C4 used one. The entries below are medians of three rounds on AC. Each rate pools the tokens and measured wave durations within a round. Setup and warm-ups are excluded. Each group of three numbers is ordered C1 / C2 / C4.
+
+| Input tokens per client | Aggregate streamed decode, precapture off (tok/s) | Aggregate streamed decode, precapture on (tok/s) | End-to-end output, precapture on (tok/s) | Slowest C4 client with precapture on (tok/s) |
+|---:|---:|---:|---:|---:|
+| 512 | 46.8 / 40.4 / 57.5 | 46.6 / 58.7 / 58.8 | 40.0 / 53.2 / 55.8 | 15.6 |
+| 2,048 | 43.5 / 34.3 / 42.6 | 42.1 / 43.8 / 43.1 | 28.7 / 35.6 / 38.6 | 10.9 |
+| 16,384 | 43.1 / 15.5 / 12.6 | 44.4 / 17.0 / 12.8 | 9.4 / 10.0 / 10.1 | 3.3 |
+
+The capacity profile's `--graph-precapture off` disables packed speculative verification. With precapture on, the engine captured 328 decode graphs at boot, reported 935 MB of additional device memory and executed packed rounds. At 512 input tokens, most of the aggregate decode gain came from C1 to C2. At 16,384 tokens, the median last client in a C4 wave waited 43.5 seconds for its first output. All 216 measured responses recalled their own key and matched the corresponding control text. The control ran first, with the additional C1/C2 prompts collected in a second pass on that server. These measurements establish operating points for this workload. [Wave timings and correctness checks](N1X_QWEN38_SCALING.csv)
+
+## Capacity and recall at the 8 GB setting
 
 The December 8 post-reboot trials used the same local DotH pack on the same 48-SM laptop, plugged in on the Balanced power scheme. Windows reported 7.99 GiB dedicated and 94.80 GiB shared, or 102.79 GiB combined. The pre-load DXGI local budget was 102.03 GiB and CUDA reported 101.84 GiB free. At the 96 GB setting these readings were 111.24 GiB combined, 110.49 GiB budget and 103.24 GiB free.
 
@@ -15,7 +42,7 @@ All 15 streams returned their own key and generated 128 tokens with zero cached 
 
 All post-reboot runs used the existing `f6f0b965` native ARM64 executable (SHA-256 `58f12945e1d08030350244f8a167cf70944d86b46f04d1032eb7a9353ba8831b`). The observer sampled Windows GPU Process Memory counters by engine PID roughly every four seconds. The table reports dedicated and shared bytes from the same sample, selected by the highest process-local usage. After the timed runs, the staged executable passed its stored-weight FP4-Local GPU numerical probe with zero failing checks. The native checks also matched 2,591 PTX entry signatures, passed all three BF12 tests and seven admission cases, and matched 320 concurrent positioned reads.
 
-## Measured limits at the 96 GB setting
+## Capacity and recall at the 96 GB setting
 
 Qwen3.8 Flash-Next FP4-Local with DotH MTP served the following per-client windows on this laptop. Each row represents one simultaneous group on December 8, 2026. Every request finished all 128 output tokens with zero cached prompt tokens and returned its own key.
 
@@ -28,7 +55,7 @@ Qwen3.8 Flash-Next FP4-Local with DotH MTP served the following per-client windo
 
 C1 and C2 reached the model’s trained ceiling. On the 4,096-token search grid, the next C4 and C8 settings were 135,168 and 65,536 tokens per client. The server refused them at 103.55 and 103.73 GiB required including reserve, against 103.24 GiB available for device allocations. Intermediate context lengths were not measured.
 
-Large concurrent prefills delayed decode for clients that received their first token early. At C4 the four requests were dispatched within 14 ms, yet first content arrived between 80 and 334 seconds. The per-client CSV preserves these differences. GPU peaks are Windows process-local samples roughly four seconds apart. C1 sampling began during prefill. [Per-client timings and verified keys](N1X_CONTEXT_RUNS.csv)
+Large concurrent prefills delayed decode for clients that received their first token early. At C4 the four requests were dispatched within 14 ms, yet first content arrived between 80 and 334 seconds. That 254-second gap alone limits this run to about 2 aggregate streamed tok/s because only 511 output tokens remained after the group's first token. Faster decode after the last client starts could recover very little of that time. GPU peaks are Windows process-local samples roughly four seconds apart. C1 sampling began during prefill. [Per-client timings and verified keys](N1X_CONTEXT_RUNS.csv)
 
 ## Workload
 
@@ -99,6 +126,25 @@ pwsh -NoProfile -File scripts/bench_n1x.ps1 -Port 9123 -Suite Power -ExpectedPow
 ```
 
 ## Reproduce
+
+For the fixed-work scaling trial, use PowerShell 7 and one native server on AC. From the repository root, launch the measured configuration with the following command. Use `off` for the control in a fresh server after the first one exits.
+
+```powershell
+$env:PATH = "$env:CUDA_PATH\bin\arm64;$env:CUDA_PATH\bin;$env:PATH"
+$env:CUDA_CACHE_PATH = (New-Item -ItemType Directory -Force target/n1x-cuda-cache).FullName
+$env:CUDA_CACHE_MAXSIZE = '2147483648'
+$model = Join-Path $env:USERPROFILE 'models/Qwen3.8-Flash-Next-FP4-Local-DotH-MTP'
+& .\target\aarch64-pc-windows-msvc\release\gb10_inference.exe --model-dir $model `
+    --server --host 127.0.0.1 --port 9125 --max-batch 4 --max-seq-len 65536 --max-tokens 128 `
+    --prefix-cache off --prefix-ckpt-mem-gb 0 --ple-ram ssd --gpu-wait block `
+    --fp4l-mtp-sidecar auto --graph-precapture on --no-update-check
+```
+
+Run the client in a second window, giving each server configuration a fresh output directory.
+
+```powershell
+pwsh -NoProfile -File scripts/bench_n1x_scaling.ps1 -Port 9125 -ExpectedPower AC -OutputDirectory target/scaling-on
+```
 
 Build the engine from the repository root and collect the matrix from a fresh output directory with the GPU free. PowerShell 7 runs the streaming client and launches one server at a time. The GPU memory reserve and host memory watchdog stay enabled.
 
