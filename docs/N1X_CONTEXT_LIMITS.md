@@ -184,6 +184,38 @@ The final requests differ by 0.06 decode tok/s on Base and 0.04 on DotH. Rates c
 
 With all three defaults enabled, each pack answered all eight thinking cases correctly, matched the 998 archived token IDs and reproduced 512 further IDs across code, prose, multi-turn and long-prompt fixtures. The reasoning suite included a 3,451-token prompt crossing the sparse-attention threshold, with six interleaved decode steps on each pack and 71 packed verification rounds on DotH. Base also reproduced its earlier answer after cancellation and slot reuse. [Token verification](../scripts/test_n1x_expert_quality.ps1) · [Fixture comparison](../scripts/compare_n1x_tokens.ps1)
 
+### Dense projection, expert routing and SSD lookahead on the 96 GB configuration
+
+The native dense-prefix indexer projects the trailing 128 key channels from the stored 640-channel MXFP8 matrix. The narrow GEMM keeps the original split-K count and reduction order. Wide dense chunks use the existing tiled GEMM. A chunk containing a sparse row still projects all four query heads and the key head. The stored-weight probe compares FP16 projections and the BF16 slot cache through the transition at position 2,052. Use `--n1x-dense-key-projection off` to restore the full projection. [Dense dispatch](../src/exl3_forward/fp4l_fwd/chains.rs) · [Transition test](../src/exl3_forward/fp4l_fwd/probe_gpu/index_keys.rs)
+
+The single-GPU shared expert computes its BF16-weight gate once per token and passes one FP32 sigmoid to the combine kernel. The previous path encoded the dot product into six FP16 channels for a second reduction across 2,560 columns. The new path preserves the rounding, saturation and routed-expert accumulation order. Eligible multi-row decode and verification also record which of the ten experts each token selected. The down GEMM skips stores for all other token/expert pairs. With four rows and disjoint picks this reduces output writes per MoE layer from 160 rows to 40, saving 600 KiB. Completely shared picks save zero down bytes. The options are `--n1x-scalar-shared-gate off` and `--n1x-mask-expert-down off`. [CUDA implementation](../kernels/gpu_fp4l_n1x.cu) · [Dispatch](../src/exl3_forward/fp4l_fwd/moe.rs)
+
+SSD lookahead shares the open shard handles with its workers and expands each distinct token triplet once per chunk. A CPU replay used the real FP4 weight and scale offsets and compared the entire sorted list of reads, including lengths and cross-page rows. With 1,024-token chunks, the 2,048-token smoke prompt's second chunk expanded 1,344 descriptors, down from 32,768, and issued the same 1,344 reads. The 10,785-token guide's ten lookahead chunks expanded 279,328 descriptors, down from 312,352, and issued the same 263,697 reads. These workloads avoided duplicating 128 and 1,280 OS handles respectively. The counts describe preparation for SSD reads. [Read-ahead](../src/exl3_forward/ple.rs)
+
+With the stored layer-0 expert weights, the gate comparison matched the original FP32 sigmoid bits and all 522,240 FP16 output elements. The down test exercised widths 1–16 with shared, disjoint and partially overlapping selections. All 10,393,600 selected FP16 values matched. All 55,705,600 unselected values and all padding guards retained their sentinels. The dense-indexer comparison matched 163,840 FP16 words and the BF16 cached keys. [Gate probe](../src/exl3_forward/fp4l_fwd/probe_gpu/scalar_gate.rs) · [Down probe](../src/exl3_forward/fp4l_fwd/probe_gpu/masked_down.rs)
+
+On native CC 12.1 with the DotH sidecar, two compatible incumbent lanes can share verification between a third request's prefill chunks. The default uses pairs of the same attention regime and keeps the joiner's prefill scratch separate. `--n1x-prefill-pair off` restores serial nested rounds. One off/on trial used the same executable, a 4,133-token uncached joiner, 512-row prefill chunks, two interleaved steps per chunk and two incumbents generating 256 tokens each. The new counter records completed packed rounds specifically during prefill. [Scheduler](../src/exl3_serve/pack.rs) · [Three-stream regression and reproduction settings](../scripts/test_n1x_prefill_pair.ps1)
+
+| Observed during the joining request | Pair off | Pair on |
+|---|---:|---:|
+| Completed nested packed rounds / interleaved steps | 0 / 16 | 16 / 16 |
+| Longest gap between visible content chunks, code stream | 592 ms | 551 ms |
+| Longest gap between visible content chunks, prose stream | 622 ms | 551 ms |
+| Joiner time to first visible content | 6.258 s | 5.313 s |
+
+All 515 generated token IDs matched across the three requests and the joiner recalled its passphrase. This trial covers two incumbent decoders with a third request prefilling. The C2/C4/C8 long-context limits above retain their previous qualification.
+
+The short single-client check used the same uncached PP2048/TG128 request twice per server. Each cell lists the two requests in order. The previous binary was built from `5681484`. The new native executable had SHA-256 `60044f6de6da52645e91347b1b7337741f02aa16424942a28378070687bb601c`. DotH used the embedded cubin and Base used driver-JIT PTX. The first and second requests differed substantially in decode speed on both builds. These two samples support parity and show similar single-client throughput.
+
+| Pack and build | Prefill tok/s | Decode tok/s | Wall seconds |
+|---|---:|---:|---:|
+| Base, previous | 1,485 / 1,589 | 23.08 / 29.71 | 6.930 / 5.603 |
+| Base, new | 1,475 / 1,582 | 23.94 / 29.79 | 6.743 / 5.597 |
+| DotH, previous | 1,385 / 1,409 | 31.98 / 48.87 | 5.487 / 4.077 |
+| DotH, new | 1,395 / 1,403 | 32.31 / 49.08 | 5.434 / 4.073 |
+
+Each pack answered all eight reasoning questions correctly and matched its pinned reference for all 998 reasoning tokens and all 512 tokens across the code, prose, long-prompt and multi-turn fixtures. The DotH reasoning run recorded 80 packed rounds. Both packs executed six interleaved decode steps in their reasoning runs. Base also passed the cancellation and slot-reuse checks. [Expert answer checks](../scripts/test_n1x_expert_quality.ps1) · [Token comparison](../scripts/compare_n1x_tokens.ps1)
+
 ### Previous native release trials
 
 The local test adapter was the 48-SM `10DE:2E03` RTX Spark N1X running Windows build 28000 and NVIDIA driver 621.47. Both native release-profile binaries report v0.8.3 and kernel build `3a4cc17a1be80264`.

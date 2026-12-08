@@ -60,6 +60,18 @@ try {
     if ($LASTEXITCODE) { throw 'Could not compile the native PLE row reuse test' }
     & target/n1x_ple_row_reuse_tests.exe
     if ($LASTEXITCODE) { throw 'FP4-Local PLE row reuse changed the decoded rows' }
+    & rustc --edition=2021 --target aarch64-pc-windows-msvc --test -O src/exl3_forward/ple/read_ahead.rs -o target/n1x_ple_read_ahead_tests.exe
+    if ($LASTEXITCODE) { throw 'Could not compile the native PLE read-ahead test' }
+    & target/n1x_ple_read_ahead_tests.exe
+    if ($LASTEXITCODE) { throw 'PLE read-ahead changed the requested histories' }
+    $oldManifest = $env:CARGO_MANIFEST_DIR
+    try {
+        $env:CARGO_MANIFEST_DIR = (Get-Location).Path
+        & rustc --edition=2021 --target aarch64-pc-windows-msvc --test tests/n1x/lane_pack_wiring.rs -o target/n1x_lane_pack_wiring.exe
+        if ($LASTEXITCODE) { throw 'Could not compile the native lane-pack wiring tests' }
+        & target/n1x_lane_pack_wiring.exe
+        if ($LASTEXITCODE) { throw 'Native lane-pack wiring checks failed' }
+    } finally { $env:CARGO_MANIFEST_DIR = $oldManifest }
     foreach ($case in 'budget_cases','position_check') {
         $output = "target/n1x_$case.exe"
         & rustc --edition=2021 --target aarch64-pc-windows-msvc --extern "anyhow=$($anyhow.FullName)" "tests/n1x/$case.rs" -o $output
