@@ -172,7 +172,7 @@ pub(crate) fn run_server(args: &[String]) {
         }
         if let Err(e) = gb10_inference::exl3_serve::run(args, &model_path) {
             gb10_inference::boot_report::error(&format!("exl3 serve: {e:#}"));
-            std::process::exit(1);
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
         }
         return;
     }

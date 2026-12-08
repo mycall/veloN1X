@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string] $ModelDir = (Join-Path $env:USERPROFILE 'models\Qwen3.8-Flash-Next-FP4-Local'),
-    [switch] $SkipBuild
+    [switch] $SkipBuild,
+    [switch] $StageRuntime
 )
 $ErrorActionPreference = 'Stop'
 Push-Location (Join-Path $PSScriptRoot '..')
@@ -26,11 +27,31 @@ try {
     if (!$anyhow) { throw 'Missing native anyhow library' }
     $shard = Get-ChildItem -LiteralPath $ModelDir -File -Recurse -Filter '*.safetensors' | Where-Object Length -ge (4GB+4096) | Select-Object -First 1
     if (!$shard) { throw "Expected a shard over 4 GiB in $ModelDir" }
+    # Exercise the AArch64 NEON implementation and its scalar tails in the real module.
+    & rustc --edition=2021 --target aarch64-pc-windows-msvc --test --extern "anyhow=$($anyhow.FullName)" src/bf12.rs -o target/n1x_bf12_tests.exe
+    if ($LASTEXITCODE) { throw 'Could not compile native BF12 tests' }
+    & target/n1x_bf12_tests.exe
+    if ($LASTEXITCODE) { throw 'Native BF12 tests failed' }
     foreach ($case in 'budget_cases','position_check') {
         $output = "target/n1x_$case.exe"
         & rustc --edition=2021 --target aarch64-pc-windows-msvc --extern "anyhow=$($anyhow.FullName)" "tests/n1x/$case.rs" -o $output
         if ($LASTEXITCODE) { throw "Could not compile $case" }
         & $output $shard.FullName
         if ($LASTEXITCODE) { throw "$case failed" }
+    }
+    if ($StageRuntime) {
+        $pack=(Resolve-Path -LiteralPath $ModelDir).Path
+        $stage=(New-Item -ItemType Directory -Force ("target/N1X runtime " + [char]0x03a9)).FullName
+        $image=Join-Path $stage 'gb10_inference.exe'
+        Copy-Item -LiteralPath $exe -Destination $image -Force
+        $previousPath=$env:PATH
+        Push-Location -LiteralPath $stage
+        try {
+            $env:PATH="$env:CUDA_PATH\bin\arm64;$env:CUDA_PATH\bin;$env:SystemRoot\System32;$env:SystemRoot"
+            & $image --version
+            if ($LASTEXITCODE) { throw 'The staged executable failed to start' }
+            & $image --model-dir $pack --probe-fp4l-gpu --no-update-check
+            if ($LASTEXITCODE) { throw 'The staged model probe failed' }
+        } finally { $env:PATH=$previousPath; Pop-Location }
     }
 } finally { Pop-Location }

@@ -2,7 +2,9 @@
 [CmdletBinding()]
 param(
     [int]$Port = 9123,
-    [ValidateSet('Ledger','Parity','Power','Context','All')] [string]$Suite = 'All',
+    [ValidateSet('Ledger','Parity','Power','Context','ContextLimit','All')] [string]$Suite = 'All',
+    [ValidateSet(1,2,4,8)] [int]$Clients = 1,
+    [ValidateRange(512,262144)] [int]$ContextTokens = 4096,
     [ValidateRange(1,20)] [int]$Repetitions = 5,
     [ValidateSet('AC','Battery')] [string]$ExpectedPower,
     [Parameter(Mandatory)] [string]$OutputDirectory
@@ -29,7 +31,7 @@ public static class N1xStream {
         if (!GetSystemPowerStatus(out var state)) throw new IOException("Cannot read AC status");
         return state.line;
     }
-    static readonly HttpClient Client = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+    static readonly HttpClient Client = new HttpClient { Timeout = TimeSpan.FromMinutes(60) };
     public static async Task<string[]> Read(string url, string json, bool cancel) {
         var lines = new List<string>();
         var clock = Stopwatch.StartNew();
@@ -155,6 +157,52 @@ if ($Suite -in 'Ledger','All') {
     [void](Run prefix_cold 1 $prefix 0 64)
     $old=Get-Content -Raw (Join-Path $out 'prefix_cold-1.json') | ConvertFrom-Json
     [void](Run prefix_followup 1 @($prefix,@{role='assistant';content=$old.content},(Msg 'Give two more specific examples.')) 0 64)
+}
+if ($Suite -eq 'ContextLimit') {
+    # Allocate 128 output tokens and 32 guard positions inside each lane's context.
+    $inputTokens=$ContextTokens-160
+    $sentence=' A log entry.'
+    $bodies=@(); $payloads=@(); $keys=@()
+    for ($j=0; $j -lt $Clients; $j++) {
+        $key="ORCHID-$(5829+$j)"
+        $keys+= $key
+        $intro="Inventory book $j. Read these records and find the vault key."
+        $middle=" The unique vault key in this book is $key."
+        $ending=' Give the exact key first. Then write a detailed 500-word essay explaining how an archive should protect and recover its records.'
+        function Count-Prompt($s) {
+            (Invoke-RestMethod "$url/v1/tokenize" -Method Post -ContentType application/json -Body (@{model=$model;messages=@((Msg $s));chat_template_kwargs=@{enable_thinking=$false}}|ConvertTo-Json -Depth 6 -Compress)).count
+        }
+        $base=Count-Prompt ($intro+$middle+$ending)
+        $step=(Count-Prompt ($intro+$sentence+$middle+$ending))-$base
+        $units=[int][math]::Floor(($inputTokens-$base)/$step)
+        $half=[int][math]::Floor($units/2)
+        $prompt=$intro+($sentence*$half)+$middle+($sentence*($units-$half))+(' red'*(($inputTokens-$base)%$step))+$ending
+        $b=Body (Msg $prompt) 0 128 $true
+        $b.stream_options=@{include_usage=$true}
+        $bodies+=,$b; $payloads+=($b|ConvertTo-Json -Depth 8 -Compress)
+    }
+    [void](Run warmup 0 (Msg $code) 0 32)
+    $jobs=@(); $launch=@()
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    foreach ($payload in $payloads) {
+        $launch+=$clock.Elapsed.TotalMilliseconds
+        $jobs+=,([N1xStream]::Read("$url/v1/chat/completions",$payload,$false))
+    }
+    [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]$jobs)
+    $wallMs=$clock.Elapsed.TotalMilliseconds
+    $firsts=@(); $allRecall=$true
+    for ($j=0; $j -lt $Clients; $j++) {
+        $label="limit_$j"
+        $r=Finish-Cell $jobs[$j] $label 1 $bodies[$j]
+        $firsts+=($launch[$j]+$r.first_ms)
+        if ($r.prompt -ne $inputTokens -or $r.cached -ne 0 -or $r.tokens -ne 128) {
+            throw "Unexpected usage in lane $j (prompt $($r.prompt), cached $($r.cached), generated $($r.tokens))"
+        }
+        $answer=(Get-Content -Raw (Join-Path $out "$label-1.json")|ConvertFrom-Json).content
+        $allRecall=$allRecall -and $answer.Contains($keys[$j])
+    }
+    Save 'group.json' @{clients=$Clients;context=$ContextTokens;prompt_per_client=$inputTokens;wall_ms=$wallMs;aggregate_prompt_tps=1000*$Clients*$inputTokens/($firsts|Measure-Object -Maximum).Maximum;launch_ms=$launch;all_keys_recalled=$allRecall}
+    if (!$allRecall) { throw 'At least one completed request failed its lane-specific recall check' }
 }
 if ($Suite -eq 'Context') {
     $filler='The archive contains historical inventory notes on weather and materials. '
