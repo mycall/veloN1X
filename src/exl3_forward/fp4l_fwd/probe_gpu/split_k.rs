@@ -46,7 +46,7 @@ pub(super) fn check(dev: &Arc<CudaDevice>, l: &Launcher, fp: &Fp4lPack) -> Resul
     use cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR;
     let max_threads = dev.attribute(CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR)?;
     anyhow::ensure!(max_threads > 0, "invalid CUDA resident thread limit {max_threads}");
-    for (name, threads) in [("xf_mx8_fixup48", 96), ("xf_nv4_gu_silu", 128), ("xf_nv4_tc", 256)] {
+    for (name, threads) in [("xf_mx8_fixup48", 96), ("xf_nv4_gu_silu", 128), ("xf_nv4_gu_silu_tc", 256), ("xf_nv4_tc", 256)] {
         let func = dev.get_func(XF_MODULE, name).with_context(|| format!("missing {XF_MODULE} kernel {name}"))?;
         let blocks = func.occupancy_max_active_blocks_per_multiprocessor(threads, 0, None)
             .with_context(|| format!("CUDA occupancy query for {name}"))?;

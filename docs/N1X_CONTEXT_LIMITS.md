@@ -103,9 +103,26 @@ The Base pack used forced PTX with fusion enabled and MTP disabled. All eight th
 | Expert gate | Prefill (tok/s) | Decode (tok/s) | Client wall time (s) |
 |---|---:|---:|---:|
 | Existing path (default) | 1,395.4 | 32.39 | 5.426 |
-| Fused gate/up and SiLU | 1,260.4 | 32.93 | 5.519 |
+| Fused gate/up and SiLU, original 16-row implementation | 1,260.4 | 32.93 | 5.519 |
 
-Fusion lowered prefill throughput by 9.7% in the clean pair, so the existing path remains the default. Fusion affects prefill. A single completion per mode does not establish a decode speed difference. To reproduce the request, launch DotH with `-Profile Concurrent -Fp4lImage cubin`, then run `pwsh -File scripts/bench_n1x.ps1 -Port 9000 -Suite ContextLimit -Clients 1 -ContextTokens 2208 -FirstBook 0 -OutputDirectory target/smoke-off`. Restart with `-FuseExpertGate` and a fresh output directory for the second measurement. [Workload and timing fields](../scripts/bench_n1x.ps1)
+Fusion lowered prefill throughput by 9.7% in the clean pair, so the existing path remains the default. Fusion affects prefill. A single completion per mode does not establish a decode speed difference. To reproduce this original 16-row comparison, use revision `648aa99`. Launch DotH with `-Profile Concurrent -Fp4lImage cubin`, then run `pwsh -File scripts/bench_n1x.ps1 -Port 9000 -Suite ContextLimit -Clients 1 -ContextTokens 2208 -FirstBook 0 -OutputDirectory target/smoke-off`. Restart with `-FuseExpertGate` and a fresh output directory for the second measurement. [Workload and timing fields](../scripts/bench_n1x.ps1)
+
+### 64-row fused NVFP4 expert prefill
+
+The next native build (`14c3aabc3695a6d9` kernel build ID, executable SHA-256 `3a0b4d500f25bf10eb89507d5f9b6c3be8e4ad4783cc8806fde366b8813c403c`) uses a 64-row shared-memory pipeline for MT4 and MT8 when fusion is enabled. The 1,024-token chunks in the Concurrent profile use MT4. A block computes matching gate and up columns, shares the rounded FP16 up values between warps, applies SiLU and writes the down-projection input.
+
+Both the offline cubin and driver-compiled PTX matched the unfused Tensor Core GEMM followed by the original activation kernel on all 440,320 checked FP16 values per image. Tests included partial tiles, an expert with 130 routed rows, repeated input rows, signed zeros, subnormals and large signed inputs. The guards on both sides of the output were intact. CUDA 13.5 reported 122 registers per thread, 48 KiB of static shared memory, zero spills and a limit of two resident blocks per SM at 256 threads. [Kernel](../kernels/gpu_fp4l_n1x.cu) · [GPU reference comparisons](../src/exl3_forward/fp4l_fwd/probe_gpu.rs)
+
+**DotH PP2048/TG128.** The same native executable served three uncached requests per setting on the 48-SM N1X at the 96 GiB carveout. The unfused server ran first, then the fused server. Both used the cubin, the Concurrent profile, one active client and the same short warm-up before each request. All six requests recalled the key and produced the same 128-token answer. Launch logs confirmed the new MT4 kernel on the fused server. [Reproduction workload](../scripts/bench_n1x.ps1)
+
+| Gate path | Prefill tok/s, in request order | Median prefill tok/s | Median decode tok/s | Median client wall time |
+|---|---|---:|---:|---:|
+| Unfused | 1,423.9 / 1,472.5 / 1,476.3 | 1,472.5 | 48.91 | 4.014 s |
+| Pipelined fusion | 1,426.9 / 1,519.9 / 1,496.6 | 1,496.6 | 48.97 | 3.968 s |
+
+Median prefill throughput rose 1.6%. Paired gains ranged from 0.2% on the first request to 3.2%. First-request decode was 32.37 and 32.38 tok/s respectively and rose on successive requests in both modes. This small, single-prompt result supports keeping the 64-row implementation available via `-FuseExpertGate`. The broader serving default remains unfused.
+
+With fusion enabled, both local packs answered all eight thinking-enabled questions correctly and reproduced their archived token IDs. DotH matched 998 IDs in that suite and 512 more in the four archived fixtures. Base matched 998 IDs with MTP disabled. The DotH quality run exercised 73 packed rounds, and both models recorded six interleaved decode steps. [Answer and token checks](../scripts/test_n1x_expert_quality.ps1)
 
 ### Previous native release trials
 

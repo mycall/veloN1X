@@ -55,6 +55,8 @@ pub(super) const XF_FNS: &[&str] = &[
     "xf_route_scatter",
     #[cfg(all(windows, target_arch = "aarch64"))]
     "xf_nv4_gu_silu",
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    "xf_nv4_gu_silu_tc",
 ];
 
 /// Launch an entry of the gpu_fp4l module on the trunk's stream (the xqlaunch! contract minus PDL:

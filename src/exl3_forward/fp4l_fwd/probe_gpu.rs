@@ -674,11 +674,19 @@ pub fn probe_gpu(dir: &str) -> Result<()> {
             for (j, &e) in pe.iter().enumerate() { for sup in 0..counts[j].div_ceil(16 * mt) { tl.push(e as i32); tl.push(sup as i32); } }
             let ntl = (tl.len() / 2) as i32;
             let (tld, ntd) = (dev.htod_sync_copy(&tl)?, dev.htod_sync_copy(&[ntl])?);
-            let mut y = dev.alloc_zeros::<u16>(rows * 2 * mi)?;
             let (fname, _) = nv4_tiles_fn(mt);
-            xflaunch!(l, fname, (((2 * mi) / 128) as u32, ntl as u32, 1), (256, 1, 1), 0,
-                      (&fx.gu_w, &fx.gu_s, &fx.gs, &xdev, &rt, &mut y, &tld, &ntd, &offs_d, &cnt_d,
-                       (h | (2 * mi) << 16) as i32, (mi | (mt << 16)) as i32))?;
+            let project_gates = |name: &str, input: &CudaSlice<u16>| -> Result<CudaSlice<u16>> {
+                let mut out = dev.alloc_zeros::<u16>(rows * 2 * mi)?;
+                xflaunch!(l, name, (((2 * mi) / 128) as u32, ntl as u32, 1), (256, 1, 1), 0,
+                          (&fx.gu_w, &fx.gu_s, &fx.gs, input, &rt, &mut out, &tld, &ntd, &offs_d, &cnt_d,
+                           (h | (2 * mi) << 16) as i32, (mi | (mt << 16)) as i32))?;
+                Ok(out)
+            };
+            let y = project_gates(fname, &xdev)?;
+            // For MT 4 and 8 this is the actual unfused production GEMM. Retain its
+            // FP16 results for both the tiled-GEMM and the fused-activation checks.
+            let tc_kernel = nv4_tc_fn(mt);
+            let tc_y = tc_kernel.map(|tf| project_gates(tf, &xdev)).transpose()?;
             dev.synchronize()?;
             let gy = dev.dtoh_sync_copy(&y)?;
             #[cfg(all(windows, target_arch = "aarch64"))]
@@ -689,25 +697,29 @@ pub fn probe_gpu(dir: &str) -> Result<()> {
                 let mut reference = dev.alloc_zeros::<u16>(elements)?;
                 let guard = 0x7dffu16;
                 let live_rows = dev.htod_sync_copy(&[rows as i32])?;
-                let mut check = |case: &str, input: &CudaSlice<u16>, gate_up: &CudaSlice<u16>| -> Result<()> {
-                    let mut fused = dev.htod_sync_copy(&vec![guard; elements + mi])?;
+                let mut check = |name: &str, threads: u32, case: &str, input: &CudaSlice<u16>, gate_up: &CudaSlice<u16>| -> Result<()> {
+                    let fused = dev.htod_sync_copy(&vec![guard; elements + 2 * mi])?;
+                    let output_ptr = *fused.device_ptr() + (mi * size_of::<u16>()) as u64;
                     xqlaunch!(l, "xq_moe_gate_mul", (elements.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0,
                               (&mut reference, gate_up, mi as i64, &live_rows))?;
-                    xflaunch!(l, "xf_nv4_gu_silu", ((mi / 64) as u32, ntl as u32 + 1, 1), (128, 1, 1), 0,
-                              (&fx.gu_w, &fx.gu_s, &fx.gs, input, &rt, &mut fused, &tld, &ntd, &offs_d, &cnt_d,
+                    xflaunch!(l, name, ((mi / 64) as u32, ntl as u32 + 1, 1), (threads, 1, 1), 0,
+                              (&fx.gu_w, &fx.gu_s, &fx.gs, input, &rt, output_ptr, &tld, &ntd, &offs_d, &cnt_d,
                                h as i32, (mi | (mt << 16)) as i32))?;
                     dev.synchronize()?;
                     let output = dev.dtoh_sync_copy(&fused)?;
-                    let bad = count_diff(&output[..elements], &dev.dtoh_sync_copy(&reference)?);
-                    let overwritten = output[elements..].iter().filter(|&&v| v != guard).count();
+                    let bad = count_diff(&output[mi..mi + elements], &dev.dtoh_sync_copy(&reference)?);
+                    let overwritten = output[..mi].iter().chain(&output[mi + elements..]).filter(|&&v| v != guard).count();
                     let ok = bad == 0 && overwritten == 0;
                     if !ok { fails += 1; }
-                    println!("FP4L_GPU_FUSED_GU {} {case} mt={mt} {elements} down-input values, {bad} bit differences, {overwritten} guard writes",
+                    println!("FP4L_GPU_FUSED_GU {} {case} mt={mt} {elements} down-input values, {bad} bit differences, {overwritten} guard writes ({name})",
                              if ok { "OK" } else { "FAIL" });
                     Ok(())
                 };
-                check("random", &xdev, &y)?;
-                if mt == 1 {
+                check("xf_nv4_gu_silu", 128, "random", &xdev, &y)?;
+                if let Some(tc_y) = tc_y.as_ref() {
+                    check("xf_nv4_gu_silu_tc", 256, "random", &xdev, tc_y)?;
+                }
+                if mt == 1 || tc_kernel.is_some() {
                     // Signed zeros, tiny magnitudes near half underflow, and large
                     // positive/negative gates exercise saturation of the sigmoid.
                     let edge: Vec<u16> = xs.iter().enumerate().map(|(i, &bits)| match (i / h) % 3 {
@@ -716,11 +728,12 @@ pub fn probe_gpu(dir: &str) -> Result<()> {
                         _ => half::f16::from_f32(half::f16::from_bits(bits).to_f32() * 256.0).to_bits(),
                     }).collect();
                     let x_edge = dev.htod_sync_copy(&edge)?;
-                    let mut y_edge = dev.alloc_zeros::<u16>(rows * 2 * mi)?;
-                    xflaunch!(l, fname, (((2 * mi) / 128) as u32, ntl as u32, 1), (256, 1, 1), 0,
-                              (&fx.gu_w, &fx.gu_s, &fx.gs, &x_edge, &rt, &mut y_edge, &tld, &ntd, &offs_d, &cnt_d,
-                               (h | (2 * mi) << 16) as i32, (mi | (mt << 16)) as i32))?;
-                    check("edge", &x_edge, &y_edge)?;
+                    let y_edge = project_gates(tc_kernel.unwrap_or(fname), &x_edge)?;
+                    if tc_kernel.is_some() {
+                        check("xf_nv4_gu_silu_tc", 256, "edge", &x_edge, &y_edge)?;
+                    } else {
+                        check("xf_nv4_gu_silu", 128, "edge", &x_edge, &y_edge)?;
+                    }
                 }
             }
             let mut worst = 0f64;
@@ -734,13 +747,8 @@ pub fn probe_gpu(dir: &str) -> Result<()> {
                 worst = worst.max(r1);
             }
             // mt 4 / 8: the served tiled kernel must equal xf_nv4_tiles_m4 bit for bit
-            let tc_diff = if let Some(tf) = nv4_tc_fn(mt) {
-                let mut y2 = dev.alloc_zeros::<u16>(rows * 2 * mi)?;
-                xflaunch!(l, tf, (((2 * mi) / 128) as u32, ntl as u32, 1), (256, 1, 1), 0,
-                          (&fx.gu_w, &fx.gu_s, &fx.gs, &xdev, &rt, &mut y2, &tld, &ntd, &offs_d, &cnt_d,
-                           (h | (2 * mi) << 16) as i32, (mi | (mt << 16)) as i32))?;
-                dev.synchronize()?;
-                Some(count_diff(&gy, &dev.dtoh_sync_copy(&y2)?))
+            let tc_diff = if let Some(tc_y) = tc_y.as_ref() {
+                Some(count_diff(&gy, &dev.dtoh_sync_copy(tc_y)?))
             } else { None };
             let ok = worst < 2e-3 && tc_diff.unwrap_or(0) == 0;
             if !ok { fails += 1; }

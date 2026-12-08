@@ -170,8 +170,8 @@ NVFP4 form: the FP4-Local experts keep the device-routed tile lists");
 }
 
 /// Prefill routed experts over the trunk's device tile lists (xq_moe_pf_count/place already ran):
-/// gate|up tiles read x through row_tok -> psc.ygu ([r][2*mi], compact rows), gate_mul -> psc.din,
-/// down tiles -> psc.yd ([r][h]); moe_prefill_tail combines.
+/// Gate/up tiles gather x through row_tok. The native fused path writes the activated rows to din.
+/// The separate path writes both projections to ygu and applies gate_mul. Down tiles read din.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn moe_experts_prefill(l: &Launcher, psc: &mut PrefillScratch, fx: &FxMoe, h: usize, mi: usize, r: usize,
                                   groups: &[(usize, u64, u64, u32)]) -> Result<()> {
@@ -189,9 +189,17 @@ pub(crate) fn moe_experts_prefill(l: &Launcher, psc: &mut PrefillScratch, fx: &F
     let fused = false;
     for &(gmt, tp, np, cap) in groups {
         if fused {
-            xflaunch!(l, "xf_nv4_gu_silu", ((mi / 64) as u32, cap, 1), (128, 1, 1), 0,
+            static PIPELINED: std::sync::Once = std::sync::Once::new();
+            static SMALL: std::sync::Once = std::sync::Once::new();
+            let (kernel, threads, announce) = if gmt >= 4 {
+                ("xf_nv4_gu_silu_tc", 256, &PIPELINED)
+            } else {
+                ("xf_nv4_gu_silu", 128, &SMALL)
+            };
+            xflaunch!(l, kernel, ((mi / 64) as u32, cap, 1), (threads, 1, 1), 0,
                       (&fx.gu_w, &fx.gu_s, &fx.gs, &psc.x, &psc.row_tok, &mut psc.din, tp, np,
                        &psc.offs_row, &psc.cnt, h as i32, (mi | (gmt << 16)) as i32))?;
+            announce.call_once(|| eprintln!("[N1X] prefill dispatched {kernel} for NVFP4 gate/up and SiLU (MT={gmt})"));
             continue;
         }
         let (f, kmt) = nv4_tiles_fn(gmt);
@@ -201,10 +209,7 @@ pub(crate) fn moe_experts_prefill(l: &Launcher, psc: &mut PrefillScratch, fx: &F
                   (&fx.gu_w, &fx.gu_s, &fx.gs, &psc.x, &psc.row_tok, &mut psc.ygu, tp, np,
                    &psc.offs_row, &psc.cnt, kn(h, 2 * mi), (mi | (gmt << 16)) as i32))?;
     }
-    if fused {
-        static ANNOUNCE: std::sync::Once = std::sync::Once::new();
-        ANNOUNCE.call_once(|| eprintln!("[N1X] prefill dispatched xf_nv4_gu_silu for NVFP4 gate/up and SiLU"));
-    } else {
+    if !fused {
         xqlaunch!(l, "xq_moe_gate_mul", (((r * mi) as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
                   (&mut psc.din, &psc.ygu, mi as i64, &psc.moerows))?;
     }

@@ -27,6 +27,7 @@ $nativeEntries = @{
     xf_route_scatter = (@($ptr) * 6 + @($int32) * 3) -join ', '
     xf_mx8_fixup48   = (@('.param .align 8 .b8 ARG[80]', $ptr) + @($int32) * 3) -join ', '
     xf_nv4_gu_silu   = (@($ptr) * 10 + @($int32) * 2) -join ', '
+    xf_nv4_gu_silu_tc = (@($ptr) * 10 + @($int32) * 2) -join ', '
 }
 $count = 0
 foreach ($module in $modules) {
