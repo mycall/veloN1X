@@ -92,6 +92,8 @@ More docs in [docs/](docs/): [PERFORMANCE.md](docs/PERFORMANCE.md) (full benchma
 
 ## Requirements
 
+The [RTX Spark N1X porting plan](docs/RTX_SPARK_N1X_PORTING_PLAN.md) tracks native Windows ARM64 bring-up, measured shared-memory capacity, and the tests required for a Windows release.
+
 - 1–8× NVIDIA DGX Spark (GB10, sm_121a); multi-box TP uses the ConnectX-7 interconnect / Velo-Fabric
 - Prebuilt release binary (recommended), or Rust + CUDA toolkit to build from source (`cargo build --release`)
 - NVFP4/FP8- or EXL3-quantized model packs (links per family in the guides)
