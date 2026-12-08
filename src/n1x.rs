@@ -56,7 +56,11 @@ pub fn check_fp4l_fit(dir: &str, parts: crate::exl3_serve::FitParts, lanes: usiz
     let gpu_need = parts.weights + parts.fixed + parts.per_lane * lanes as u64 + sidecar;
     // Keep allocator/desktop headroom in both budgets; they describe overlapping physical memory.
     let reserve = crate::memwatch::watchdog_floor_bytes().max(2 << 30);
-    let spill = gpu_need.saturating_sub(b.dedicated.saturating_sub(b.local_usage));
+    // LOCAL.CurrentUsage is process-local. Other processes can occupy the carveout too.
+    // In the conservative placement estimate, up to the entire shared region could be
+    // included in current free device bytes. Charge the remaining demand to host headroom.
+    let dedicated_room = gpu_room.saturating_sub(b.shared).min(b.dedicated.saturating_sub(b.local_usage));
+    let spill = gpu_need.saturating_sub(dedicated_room);
     // Allow for temporary per-layer reads, repacking and the process working set.
     let host_need = (4 << 30) + spill + if ple == "ram" { parts.table } else { 0 };
     eprintln!("[N1X] dedicated {:.2} + shared {:.2} GiB; local budget {:.2}, CUDA free {:.2}; estimated GPU peak {:.2}, host room {:.2} GiB",
