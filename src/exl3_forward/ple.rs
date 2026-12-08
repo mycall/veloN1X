@@ -583,9 +583,6 @@ impl PleDev {
     /// WP05: the fetch is unchanged; the decode is the exact group rewrite (ple_decode_row_fast)
     /// unless --wp05-off disables `row`.
     pub(super) fn embed_row(&self, uids: &[i64; 16], out: &mut [u16]) -> Result<()> {
-        if !wp05_on("row") {
-            return self.embed_row_ref(uids, out);
-        }
         assert_eq!(out.len(), 2560);
         let mut raw = [0u8; PLE_ROW_MAX];
         if let Some(fx) = self.fx.as_ref() {
@@ -595,6 +592,11 @@ impl PleDev {
                 fp4l_fwd::ple_fx_decode(&raw, fx.gs, &mut out[hh * 160..(hh + 1) * 160]);
             }
             return Ok(());
+        }
+        // The WP05 row switch selects the fast or reference trellis decoder.
+        // FP4L above has its own encoding and is also used by embed_row_ref.
+        if !wp05_on("row") {
+            return self.embed_row_ref(uids, out);
         }
         for (hh, &uid) in uids.iter().enumerate() {
             self.fetch_row(uid, &mut raw)?;
@@ -639,8 +641,6 @@ impl PleDev {
     /// own drive round trip (TP=1 posture, table on SSD: ~128 preads per verify round were ~2.5 ms of host time
     /// with the GPU idle). Advisory only: errors are ignored, nothing is read here, the bytes `fetch_row` returns are
     /// unchanged. No-op for the RAM-resident table.
-    #[cfg(windows)]
-    pub(super) fn prefetch_rows(&self, uids: &[i64]) { let _ = uids; }
     #[cfg(target_os = "linux")]
     pub(super) fn prefetch_rows(&self, uids: &[i64]) {
         if self.ram.get().is_some() { return; }
@@ -717,6 +717,7 @@ impl PleDev {
     }
 
     /// PERFFIX1: `prefetch_rows` for the 16 rows of each n-gram history.
+    #[cfg(target_os = "linux")]
     pub(super) fn prefetch_h3s(&self, h3s: &[[i32; 3]]) {
         if self.ram.get().is_some() { return; }
         let uids: Vec<i64> = h3s.iter().flat_map(|h| self.ngram_uids(h)).collect();
@@ -726,6 +727,7 @@ impl PleDev {
     /// `prefetch_h3s` split over up to `nt` scoped threads (each advise call is independent; at most one
     /// thread per 64 histories so short chunks stay on the calling thread). Workers re-pin to the worker
     /// CPU mask, as in `rows_par`.
+    #[cfg(target_os = "linux")]
     pub(super) fn prefetch_h3s_par(&self, h3s: &[[i32; 3]], nt: usize) {
         if self.ram.get().is_some() || h3s.is_empty() { return; }
         let nt = nt.min(h3s.len().div_ceil(64)).max(1);
@@ -829,6 +831,7 @@ impl FwdModel {
         let mut hist = self.ple_hist.lock().unwrap();
         // PERFFIX1: queue every SSD row of this step at once (the ring advanced on a copy exactly as the loop below
         // advances it); no-op for the RAM table
+        #[cfg(target_os = "linux")]
         if ple.ram.get().is_none() {
             let mut sim = hist.clone();
             let h3s: Vec<[i32; 3]> = (0..m).map(|q| {

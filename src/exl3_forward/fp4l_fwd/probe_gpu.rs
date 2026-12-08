@@ -474,6 +474,7 @@ pub fn probe_gpu(dir: &str) -> Result<()> {
                  if lossy { " (lossy by design: no pass bound)" } else { "" });
         Ok(())
     };
+    dense("model.language_model.layers.0.linear_attn.in_proj_a", "FP4L_GPU_MX8", None, None)?;
     dense("model.language_model.layers.0.linear_attn.in_proj_qkv", "FP4L_GPU_MX8", None, None)?;
     dense("model.language_model.layers.0.linear_attn.in_proj_z", "FP4L_GPU_MX8", None, None)?;
     dense("model.language_model.layers.0.linear_attn.out_proj", "FP4L_GPU_MX8", None, None)?;

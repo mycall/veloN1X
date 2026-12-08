@@ -65,5 +65,15 @@ fn main() {
     assert!(!check(98, 105, 110, 0, 20, 15, 0));
     assert!(check(88, 103, 110, 0, 18, 140, 0));
     assert!(!check(88, 103, 110, 0, 20, 40, 85));
+    let after_capture = |cuda: u64, local: u64, host: u64, commit: u64| {
+        *SAMPLE.lock().unwrap() = [96, 15, 110, 110 - local, cuda, 110, host, commit, 0, 0].map(|v| v * gib);
+        n1x::check_graph_headroom().is_ok()
+    };
+    assert!(after_capture(5, 5, 5, 5));
+    assert!(!after_capture(4, 5, 5, 5));
+    assert!(!after_capture(5, 4, 5, 5));
+    assert!(!after_capture(5, 5, 4, 5));
+    assert!(!after_capture(5, 5, 5, 4));
+    println!("Passed five post-capture reserve cases");
     println!("Passed seven simulated admission cases, including a 98 GiB fit and separate CUDA/DXGI/host/commit/adapter-wide refusals");
 }

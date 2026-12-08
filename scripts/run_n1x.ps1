@@ -3,7 +3,7 @@ param(
     [ValidateSet('Base', 'DotH')] [string] $Model = 'Base',
     [string] $ModelsRoot = (Join-Path $env:USERPROFILE 'models'),
     [ValidateRange(1, 65535)] [int] $Port = 9000,
-    [ValidateSet('Smoke','Benchmark')] [string] $Profile = 'Smoke',
+    [ValidateSet('Smoke','Benchmark','Concurrent')] [string] $Profile = 'Smoke',
     [switch] $DisableMtp,
     [switch] $DumpTokens,
     [ValidateSet('Serve', 'Probe', 'Preflight')] [string] $Mode = 'Serve'
@@ -45,11 +45,18 @@ try {
         $params += '--probe-fp4l-gpu'
     } else {
         $params += @('--server','--host','127.0.0.1','--port',"$Port",'--ple-ram','ssd','--gpu-wait','block')
-        if ($Profile -eq 'Benchmark') {
+        if ($Profile -ne 'Smoke') {
             if (!$env:CUDA_CACHE_PATH) {
                 $env:CUDA_CACHE_PATH = (New-Item -ItemType Directory -Force (Join-Path $PSScriptRoot '../target/n1x-cuda-cache')).FullName
             }
             if (!$env:CUDA_CACHE_MAXSIZE) { $env:CUDA_CACHE_MAXSIZE = '2147483648' }
+        }
+        if ($Profile -eq 'Concurrent') {
+            $packLanes = if ($Model -eq 'DotH' -and !$DisableMtp) { 'on' } else { 'off' }
+            $params += @('--max-batch','4','--max-seq-len','65536','--max-tokens','512','--prefix-cache','off',
+                '--prefix-ckpt-mem-gb','0','--graph-precapture','on','--lane-pack',$packLanes,
+                '--prefill-chunk','1024','--prefill-interleave','2')
+        } elseif ($Profile -eq 'Benchmark') {
             $params += @('--max-batch','3','--max-seq-len','65536','--max-tokens','512','--prefix-cache','on')
         } else {
             $params += @('--max-batch','1','--max-seq-len','4096','--max-tokens','128','--prefix-cache','off',

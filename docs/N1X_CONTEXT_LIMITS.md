@@ -67,6 +67,23 @@ The timings measure live localhost HTTP streams. Aggregate prefill divides all u
 
 ## Windows ARM64 qualification
 
+### FP4 expert and answer checks on the 96 GB configuration
+
+On December 8, 2026 the tuned native executable (SHA-256 `a73bb291bee5d3fc6c2dc3f4dc8954818508592a5fe991fc2a60f56917c2b4c6`) served the local DotH pack with the Concurrent profile. After graph capture the process reported 27.52 GiB of device headroom, 13.53 GiB of host headroom and a 4.66 GiB reserve. The NVFP4 probe compared gate, up and down projections for ten layer-zero experts to a host calculation from the stored checkpoint. Across widths 1–16 the largest relative L2 error was 0.000212. The tracked first row had zero bit differences across widths. The 48-column MXFP8 projection had relative L2 error at most 0.000217 on decode.
+
+The answer test sent two waves of four distinct greedy requests. One 3,411-token prompt joined shorter requests. With thinking disabled the previous release (`58f12945…`) and the tuned release emitted identical token IDs for all eight answers, including termination. The suite deliberately reports the wrong answer as a failure. The tuned Concurrent profile also matched all 512 archived generated token IDs across the code, prose, long-input and multi-turn fixtures. [Reproducible prompts and expected answers](../scripts/test_n1x_expert_quality.ps1) · [Token comparison](../scripts/compare_n1x_tokens.ps1)
+
+| DotH mode on the tuned build | Correct answers | Packed rounds | Decode steps during joining prefills |
+|---|---:|---:|---:|
+| Thinking disabled | 7 / 8 | 4 | 6 |
+| Thinking enabled | 8 / 8 | 72 | 6 |
+
+Both builds returned `[1, 2]` on the stack-tracing question with thinking disabled, including when the request ran alone. Both returned the correct `[3,1,4,1]` when it ran alone with thinking enabled. The other checks covered arithmetic, retrieval, ordering, revisions and filtering. These cases test the port and exercise a real model error. Estimating how much quality the original FP4 quantization costs would require a matched higher-precision checkpoint.
+
+The Base pack also answered all eight questions correctly with thinking enabled, MTP disabled and the `--wp05-off row` diagnostic active. The isolated thinking-disabled stack question produced the same wrong answer on Base. The plain server recorded six interleaved steps and zero packed rounds.
+
+### Previous native release trials
+
 The local test adapter was the 48-SM `10DE:2E03` RTX Spark N1X running Windows build 28000 and NVIDIA driver 621.47. Both native release-profile binaries report v0.8.3 and kernel build `3a4cc17a1be80264`.
 
 | Trials | Build checkout | Source build | Executable SHA-256 |

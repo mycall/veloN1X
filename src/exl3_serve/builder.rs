@@ -695,6 +695,12 @@ the free memory that matters is the 'after the boot' figure of the PLE line belo
         parse_prefill_interleave(Some(crate::opts::var(crate::opt!("prefill-interleave")).ok()
             .unwrap_or_else(|| crate::opt!("prefill-interleave").def().def.to_string()).as_str()))?, tp_rank.is_some(), chunk);
     if let Some(line) = il_line { crate::drprintln!("{line}"); }
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    {
+        if precapture { crate::n1x::check_graph_headroom()?; }
+        eprintln!("[N1X] decode lanes={width} precapture={precapture} packed={} prefill chunk={chunk} interleave={interleave}",
+                  lane_pack.on());
+    }
     if width > 1 && spec_live {
         crate::dprintln!("[exl3-serve] load-adaptive batching (--spec-lanes-max): {} (--max-batch {width})", match spec_policy {
             SpecLanes::Auto => "auto — each round picks serial speculation or ONE shared plain step by estimated aggregate tokens/s".to_string(),

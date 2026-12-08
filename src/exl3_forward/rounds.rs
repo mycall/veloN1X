@@ -317,6 +317,7 @@ step (no draft fits before the sparse switch)"));
         // t(j) = t_{j-2}; row q history = [t_{q-2}, t_{q-1}, t_q]
         let h3 = [t(q), t(q + 1), toks[q]];
         let uids = ple.ngram_uids(&h3);
+        #[cfg(target_os = "linux")]
         ple.prefetch_rows(&uids); // PERFFIX1: the row's 16 reads in flight together (no-op for the RAM table)
         ple.embed_row(&uids, st.ple_row(q))
     }
@@ -348,10 +349,13 @@ step (no draft fits before the sparse switch)"));
             Some((s, h, t)) if s == slot && h == hp && t.len() <= m && t[..] == toks_v[..t.len()] => t.len(),
             _ => 0,
         };
+        #[cfg(target_os = "linux")]
         if let Some(ple) = self.ple.as_ref() {
             // PERFFIX1: queue every SSD row of this verify at once (no-op for the RAM table)
             let t = |j: usize| -> i32 { if j >= 2 { toks_v[j - 2] } else if j == 1 { hp.1 } else { hp.0 } };
             ple.prefetch_h3s(&(have..m).map(|q| [t(q), t(q + 1), toks_v[q]]).collect::<Vec<_>>());
+        }
+        if self.ple.is_some() {
             for q in have..m {
                 self.wp05_ple_row(st, hp, toks_v, q)?;
             }

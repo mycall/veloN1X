@@ -489,7 +489,11 @@ impl FwdModel {
         // FP4L: NVFP4 routed experts (gate|up -> xq_moe_gate_mul -> down, into sc.yd); the WP20 /
         // coop / fh / grouped trellis sequences below are trellis-only and are skipped.
         let fx_moe = moe.fx.as_ref();
-        if let Some(fx) = fx_moe { fp4l_fwd::moe_experts_decode(l, sc, fx, h, mi, m, emax)?; }
+        if let Some(fx) = fx_moe {
+            // Each row routes to topk experts. The scratch also serves wider graph shapes.
+            let slots = (m * topk).min(ne).min(sc.idxmap.len());
+            fp4l_fwd::moe_experts_decode(l, sc, fx, h, mi, m, slots)?;
+        }
         let (wp20, rung1_sel) = if fx_moe.is_some() { (None, false) }
                                 else { self.wp20_select(l, sc, m, emax as usize, moe_coop, moe.bits) };
         let wp20_chk = wp20.is_some() && wp20_check_on() && !stream_capturing(l);

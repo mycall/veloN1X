@@ -409,9 +409,12 @@ pub(crate) fn fx_experts(dev: &Arc<CudaDevice>, fp: &Fp4lPack, prefix: &str, loc
     for r in res { r?; }
     let bad = gu_s.iter().chain(dn_s.iter()).filter(|&&b| b & 0x80 != 0 || b & 0x7F == 0x7F).count();
     anyhow::ensure!(bad == 0, "FP4L {prefix}: {bad} expert block scales are negative or NaN — refusing to serve them");
+    // Finish each synchronous copy and release its host staging before allocating
+    // the next device tensor. Both draw from physical RAM on the N1X.
+    let upload = |bytes: Vec<u8>| dev.htod_sync_copy(&bytes);
     Ok(FxMoe {
-        gu_w: dev.htod_sync_copy(&gu_w)?, gu_s: dev.htod_sync_copy(&gu_s)?,
-        dn_w: dev.htod_sync_copy(&dn_w)?, dn_s: dev.htod_sync_copy(&dn_s)?,
+        gu_w: upload(gu_w)?, gu_s: upload(gu_s)?,
+        dn_w: upload(dn_w)?, dn_s: upload(dn_s)?,
         gs: dev.htod_sync_copy(&gs)?, n_local: ne,
     })
 }

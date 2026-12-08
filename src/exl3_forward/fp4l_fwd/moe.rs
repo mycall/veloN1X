@@ -28,15 +28,15 @@ pub(super) fn nv4_tiles_fn(mt: usize) -> (&'static str, usize) {
 /// Decode / verify (m <= 16) routed experts after the trunk's routing: gate|up -> sc.ygu
 /// ([slot][m][2*mi]), silu(g)*u -> sc.din (xq_moe_gate_mul), down -> sc.yd ([slot][m][h]); the
 /// trunk's shared expert and combine follow unchanged.
-pub(crate) fn moe_experts_decode(l: &Launcher, sc: &mut Scratch, fx: &FxMoe, h: usize, mi: usize, m: usize, emax: i32) -> Result<()> {
-    anyhow::ensure!((1..=16).contains(&m) && (2 * mi) % 64 == 0 && h % 64 == 0 && h % 64 == 0 && mi % 64 == 0,
+pub(crate) fn moe_experts_decode(l: &Launcher, sc: &mut Scratch, fx: &FxMoe, h: usize, mi: usize, m: usize, emax: usize) -> Result<()> {
+    anyhow::ensure!((1..=16).contains(&m) && h % 128 == 0 && mi % 128 == 0,
                     "FP4L MoE decode: m {m}, h {h}, mi {mi} outside the xf_nv4_moe contract");
     crate::metrics::fp4l_moe(m);
     let f = nv4_moe_fn();
     xflaunch!(l, f, (((2 * mi) / 64) as u32, emax as u32, 1), (128, 1, 1), 0,
               (&fx.gu_w, &fx.gu_s, &fx.gs, &sc.x, 0i64, &mut sc.ygu, &sc.idxmap, &sc.esel,
                m as i32, h as i32, (2 * mi) as i32, mi as i32))?;
-    xqlaunch!(l, "xq_moe_gate_mul", (((emax as usize * m * mi) as u32) / 256 + 1, 1, 1), (256, 1, 1), 0,
+    xqlaunch!(l, "xq_moe_gate_mul", ((emax * m * mi).div_ceil(256) as u32, 1, 1), (256, 1, 1), 0,
               (&mut sc.din, &sc.ygu, (m * mi) as i64, &sc.esel))?;
     xflaunch!(l, f, ((h / 64) as u32, emax as u32, 1), (128, 1, 1), 0,
               (&fx.dn_w, &fx.dn_s, &fx.gs, &sc.din, (m * mi) as i64, &mut sc.yd, &sc.idxmap, &sc.esel,
@@ -115,7 +115,11 @@ NVFP4 form: the FP4-Local experts keep the device-routed tile lists");
             .map(|k| (1usize << k, tl_base + (k * max_tiles as usize * 2 * 4) as u64, nt_base + (k * 4) as u64, caps[k] as u32))
             .collect()
     } else {
-        vec![(mt, *psc.pf_tiles.device_ptr() as u64, *psc.pf_ntiles.device_ptr() as u64, max_tiles)]
+        // Each occupied expert needs one row for its first tile. Each extra tile
+        // needs another 16*mt rows at that expert, whatever the routing distribution.
+        let occupied = ne.min(r);
+        let cap = occupied + (r - occupied) / (16 * mt);
+        vec![(mt, *psc.pf_tiles.device_ptr() as u64, *psc.pf_ntiles.device_ptr() as u64, cap as u32)]
     };
     if pe {
         xqlaunch!(l, "xq_moe_pf_count4", (1, 1, 1), (1024, 1, 1), 0,

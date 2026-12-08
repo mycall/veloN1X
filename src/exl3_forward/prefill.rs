@@ -202,6 +202,7 @@ impl FwdModel {
             // verify paths): the build's synchronous preads then find the pages cached instead of each
             // waiting for its own drive round trip while the GPU idles at the layer-1 boundary. Advisory
             // only, so the rows are unchanged; no-op for the RAM table.
+            #[cfg(target_os = "linux")]
             ple.prefetch_h3s_par(&h3s, 8);
             ple.rows_par(&h3s, rows, false)?;
             if ple_xcheck_on() {

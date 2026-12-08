@@ -3,6 +3,12 @@
 
 use super::*;
 
+// Each warp covers 16 output columns. Multi-block projections keep the kernel's
+// 128-column block stride. Narrow projections only need the warps with live columns.
+fn mx8_threads(n: usize) -> u32 {
+    32 * n.div_ceil(16).clamp(1, 8) as u32
+}
+
 // ------------------------------------------------------------------------------------------------
 // Dense dispatch
 // ------------------------------------------------------------------------------------------------
@@ -58,7 +64,7 @@ pub(crate) fn fx_small(l: &Launcher, q: &Quad, fx: &FxW, x: u64, y: u64, yf: u64
     let (yp, yfp) = if yf != 0 { (0u64, if ks > 1 { 0u64 } else { yf }) } else { (y, 0u64) };
     let wsp = *ws.device_ptr() as u64;
     match fx {
-        FxW::Mx8 { w, s } => xflaunch!(l, "xf_mx8_gemm", (tiles, ks, 1), (256, 1, 1), 0,
+        FxW::Mx8 { w, s } => xflaunch!(l, "xf_mx8_gemm", (tiles, ks, 1), (mx8_threads(n), 1, 1), 0,
             (w, s, x, yp, yfp, wsp, cnt, m as i32, k as i32, n as i32, ks as i32)),
         FxW::F16 { w, osc } => xflaunch!(l, "xf_f16w_gemm", (tiles, ks, 1), (256, 1, 1), 0,
             (w, x, yp, yfp, wsp, cnt, m as i32, k as i32, n as i32, ks as i32, *osc)),
@@ -99,7 +105,7 @@ pub(crate) fn fx_pair(l: &Launcher, q0: &Quad, q1: &Quad, x: u64, y0: u64, y1: u
         ws: [ws0.0, ws1.0],
         cnt: [cnt(q0), cnt(q1)],
     };
-    xflaunch!(l, "xf_mx8_gemm_x2", (n.div_ceil(128) as u32, ks, 2), (256, 1, 1), 0,
+    xflaunch!(l, "xf_mx8_gemm_x2", (n.div_ceil(128) as u32, ks, 2), (mx8_threads(n), 1, 1), 0,
               (p, x, m as i32, k as i32, n as i32, ks as i32))?;
     Ok(true)
 }

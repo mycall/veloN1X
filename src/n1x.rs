@@ -45,21 +45,46 @@ pub fn host_available() -> Option<u64> {
         .then_some(physical.min(commit))
 }
 
+impl Budget {
+    fn read() -> Result<Self> {
+        let mut sample = Self::default();
+        let rc = unsafe { velo_n1x_budget(&mut sample) };
+        ensure!(rc == 0, "could not query native CUDA/DXGI/host budgets (stage {rc})");
+        Ok(sample)
+    }
+
+    fn free_dedicated(&self) -> u64 { self.dedicated.saturating_sub(self.adapter_dedicated_usage) }
+    fn free_shared(&self) -> u64 { self.shared.saturating_sub(self.adapter_shared_usage) }
+    fn gpu_room(&self) -> u64 {
+        self.free_dedicated().saturating_add(self.free_shared())
+            .min(self.cuda_free).min(self.local_budget.saturating_sub(self.local_usage))
+    }
+}
+
+fn gib(bytes: u64) -> f64 { bytes as f64 / (1u64 << 30) as f64 }
+fn reserve_bytes() -> u64 { crate::memwatch::watchdog_floor_bytes().max(2 << 30) }
+
+pub fn check_graph_headroom() -> Result<()> {
+    let b = Budget::read()?;
+    let gpu = b.gpu_room();
+    let host = b.host_available.min(b.commit_available);
+    let reserve = reserve_bytes();
+    eprintln!("[N1X] after graph capture: device headroom {:.2} GiB, host headroom {:.2} GiB, reserve {:.2} GiB",
+              gib(gpu), gib(host), gib(reserve));
+    ensure!(gpu.min(host) >= reserve, "insufficient FP4-Local headroom after graph capture: device {:.2}, host {:.2}, required reserve {:.2} GiB",
+            gib(gpu), gib(host), gib(reserve));
+    Ok(())
+}
+
 pub fn check_fp4l_fit(dir: &str, parts: crate::exl3_serve::FitParts, lanes: usize, ple: &str) -> Result<()> {
-    let mut b = Budget::default();
-    let rc = unsafe { velo_n1x_budget(&mut b) };
-    ensure!(rc == 0, "could not query native CUDA/DXGI/host budgets (stage {rc})");
-    let gib = |n: u64| n as f64 / (1u64 << 30) as f64;
-    let free_dedicated = b.dedicated.saturating_sub(b.adapter_dedicated_usage);
-    let free_shared = b.shared.saturating_sub(b.adapter_shared_usage);
-    let adapter_room = free_dedicated.saturating_add(free_shared);
-    let gpu_room = adapter_room.min(b.cuda_free).min(b.local_budget.saturating_sub(b.local_usage));
+    let b = Budget::read()?;
+    let (free_dedicated, free_shared, gpu_room) = (b.free_dedicated(), b.free_shared(), b.gpu_room());
     let host_room = b.host_available.min(b.commit_available);
     let sidecar = crate::fp4l::mtp_sidecar_in_dir(std::path::Path::new(dir))
         .map(std::fs::metadata).transpose()?.map_or(0, |m| m.len());
     let gpu_need = parts.weights + parts.fixed + parts.per_lane * lanes as u64 + sidecar;
     // Keep allocator/desktop headroom in both budgets; they describe overlapping physical memory.
-    let reserve = crate::memwatch::watchdog_floor_bytes().max(2 << 30);
+    let reserve = reserve_bytes();
     // LOCAL.CurrentUsage is process-local. Other processes can occupy the carveout too.
     // In the conservative placement estimate, up to the entire shared region could be
     // included in current free device bytes. Charge the remaining demand to host headroom.
