@@ -56,6 +56,10 @@ try {
     if ($LASTEXITCODE) { throw 'Could not compile the native FP4-Local PLE test' }
     & target/n1x_ple_codec_tests.exe
     if ($LASTEXITCODE) { throw 'FP4-Local PLE lookup and scalar decoder disagree' }
+    & rustc --edition=2021 --target aarch64-pc-windows-msvc --test -O src/exl3_forward/ple/row_reuse.rs -o target/n1x_ple_row_reuse_tests.exe
+    if ($LASTEXITCODE) { throw 'Could not compile the native PLE row reuse test' }
+    & target/n1x_ple_row_reuse_tests.exe
+    if ($LASTEXITCODE) { throw 'FP4-Local PLE row reuse changed the decoded rows' }
     foreach ($case in 'budget_cases','position_check') {
         $output = "target/n1x_$case.exe"
         & rustc --edition=2021 --target aarch64-pc-windows-msvc --extern "anyhow=$($anyhow.FullName)" "tests/n1x/$case.rs" -o $output

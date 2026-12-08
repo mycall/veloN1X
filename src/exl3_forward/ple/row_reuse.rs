@@ -1,0 +1,55 @@
+//! Reuse complete embeddings for identical token histories within an SSD prefill gather.
+
+/// Build first occurrences directly in their final rows. The immutable table, shard
+/// layout, head order and global decoder scale are common to this entire call.
+pub(crate) fn gather<E>(histories: &[[i32; 3]], out: &mut [u16],
+                        build: impl FnOnce(&[usize], &mut [u16]) -> Result<(), E>) -> Result<(), E> {
+    const WIDTH: usize = 2560;
+    let mut first = std::collections::HashMap::with_capacity(histories.len());
+    let sources: Vec<usize> = histories.iter().enumerate()
+        .map(|(i, h)| *first.entry(*h).or_insert(i))
+        .collect();
+    if first.len() == histories.len() { return build(&[], out); }
+    build(&sources, out)?;
+    for (dst, &src) in sources.iter().enumerate() {
+        if dst != src { out.copy_within(src * WIDTH..(src + 1) * WIDTH, dst * WIDTH); }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_and_unique_histories_match_independent_reads() {
+        // All three history elements affect the result. The 64-row worker boundary
+        // is crossed by repeats, with a late first occurrence and an unmodified tail.
+        for unique in [1, 4, 97, 1024] {
+            let histories: Vec<_> = (0..1024).map(|i| {
+                let j = i % unique;
+                [j / 16, (j / 4) % 4, j % 4]
+            }).collect();
+            let record = |h: &[i32; 3], head: usize, channel: usize| {
+                (h[0] * 997 + h[1] * 43 + h[2] * 137 + head as i32 * 89 + channel as i32) as u16
+            };
+            let mut actual = vec![0xdead; histories.len() * 2560 + 1];
+            let mut reads = 0;
+            gather(&histories, &mut actual, |sources, out| -> Result<(), ()> {
+                for (i, h) in histories.iter().enumerate() {
+                    if !sources.is_empty() && sources[i] != i { continue; }
+                    for head in 0..16 {
+                        reads += 2; // Separate code and scale records per head.
+                        for channel in 0..160 { out[i * 2560 + head * 160 + channel] = record(h, head, channel); }
+                    }
+                }
+                Ok(())
+            }).unwrap();
+            assert_eq!(reads, unique * 32);
+            for (i, row) in actual.chunks_exact(2560).enumerate() {
+                for (j, &bits) in row.iter().enumerate() { assert_eq!(bits, record(&histories[i], j / 160, j % 160)); }
+            }
+            assert_eq!(actual.last(), Some(&0xdead));
+        }
+    }
+}

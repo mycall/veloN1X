@@ -4,6 +4,9 @@
 
 use super::*;
 
+#[cfg(all(windows, target_arch = "aarch64"))]
+mod row_reuse;
+
 /// WP05 escape (diagnostics / A-B / bisect): --wp05-off=1 (or `all`) restores every pre-WP05
 /// host path; a comma list disables single parts: `row` (embed_row group decode -> per-bit
 /// decode), `par` (prefill PLE: parallel build + pinned async upload -> sequential +
@@ -769,8 +772,18 @@ impl PleDev {
     pub(super) fn rows_par(&self, h3s: &[[i32; 3]], out: &mut [u16], reference: bool) -> Result<()> {
         let n = h3s.len();
         anyhow::ensure!(out.len() >= n * 2560, "ple rows_par: out {} < {} rows", out.len(), n);
-        let run = |hh: &[[i32; 3]], o: &mut [u16]| -> Result<()> {
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        if !reference && self.fx.is_some() && self.ram.get().is_none() && n > 1 {
+            return row_reuse::gather(h3s, out, |sources, out| self.build_rows_par(h3s, out, false, sources));
+        }
+        self.build_rows_par(h3s, out, reference, &[])
+    }
+
+    fn build_rows_par(&self, h3s: &[[i32; 3]], out: &mut [u16], reference: bool, sources: &[usize]) -> Result<()> {
+        let n = h3s.len();
+        let run = |start: usize, hh: &[[i32; 3]], o: &mut [u16]| -> Result<()> {
             for (q, h) in hh.iter().enumerate() {
+                if !sources.is_empty() && sources[start + q] != start + q { continue; }
                 let uids = self.ngram_uids(h);
                 let row = &mut o[q * 2560..(q + 1) * 2560];
                 if reference { self.embed_row_ref(&uids, row)?; } else { self.embed_row(&uids, row)?; }
@@ -781,12 +794,18 @@ impl PleDev {
         // in flight; the RAM table is decode-bound (8 threads). Rows are independent: the split changes no bit.
         let nt = if reference { 1 } else if self.ram.get().is_some() { (n / 32).clamp(1, 8) } else { (n / 16).clamp(1, 64) };
         if nt <= 1 {
-            return run(h3s, &mut out[..n * 2560]);
+            return run(0, h3s, &mut out[..n * 2560]);
         }
         let per = n.div_ceil(nt);
         let res: Vec<Result<()>> = std::thread::scope(|s| {
-            let hs: Vec<_> = h3s.chunks(per).zip(out[..n * 2560].chunks_mut(per * 2560))
-                .map(|(hh, o)| s.spawn(move || { crate::cpu_affinity::pin_worker(); run(hh, o) }))
+            let hs: Vec<_> = h3s.chunks(per).zip(out[..n * 2560].chunks_mut(per * 2560)).enumerate()
+                .filter_map(|(i, (hh, o))| {
+                    let start = i * per;
+                    if !sources.is_empty() && !sources[start..start + hh.len()].iter().any(|&src| src >= start) {
+                        return None;
+                    }
+                    Some(s.spawn(move || { crate::cpu_affinity::pin_worker(); run(start, hh, o) }))
+                })
                 .collect();
             hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("ple row thread panicked")))).collect()
         });
