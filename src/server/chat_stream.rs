@@ -97,6 +97,7 @@ where
         let mut stream_dec = make_decoder();
         let mut acc = String::new();
         let mut n = 0usize;
+        let mut token_dump = crate::opts::var(crate::opt!("dump-tokens")).is_ok().then(Vec::new);
         let mut cached = 0usize; // v0.7.3 (#8.2): prefix-cache-served prompt tokens
         let mut last_tok: Option<u32> = None;
         let mut stop_hit = false;
@@ -136,6 +137,7 @@ where
                     // the request's first generated token: the role chunk leaves now
                     if let Some(r) = role_pending.take() { yield Ok(Event::default().data(r)); }
                     n += 1;
+                    if let Some(ids) = token_dump.as_mut() { ids.push(t); }
                     mt.tok();
                     last_tok = Some(t);
                     if first_tok.is_none() { first_tok = Some(std::time::Instant::now()); }
@@ -405,6 +407,7 @@ where
                                stop_kind(sched_reason.as_deref(), stop_hit), stop_info);
             }
         }
+        if let Some(ids) = token_dump { dump_tokens(&completion_id, &ids); }
         // WP08: `stop_reason` only when the loop detector ended the stream (else unchanged).
         let stop_reason_field = stop_reason_of(&finish)
             .map(|r| format!(",\"stop_reason\":\"{r}\"")).unwrap_or_default();

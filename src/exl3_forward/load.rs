@@ -2116,6 +2116,16 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
             Some(fp4l_fwd::FxCtx { plain: fx_plain, norms: fx_norms, hc_cap })
         } else { None };
 
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        let n1x_prefill_pair = {
+            use cudarc::driver::sys::CUdevice_attribute::*;
+            let option = crate::opt!("n1x-prefill-pair");
+            let doth = fx_side.as_ref().and_then(|s| std::path::Path::new(&s.path).file_name())
+                .and_then(|s| s.to_str()).is_some_and(|name| name.starts_with("mtp-doth-"));
+            doth && crate::opts::is_on_value(crate::opts::get(option).as_deref().unwrap_or(option.def().def))
+                && matches!(dev.attribute(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR), Ok(12))
+                && matches!(dev.attribute(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR), Ok(1))
+        };
         let model = Arc::new(FwdModel {
             tc,
             dev,
@@ -2124,6 +2134,8 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
             embed,
             embed_bf: fx_plain,
             fxc,
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            n1x_prefill_pair,
             layers,
             hc_mixer,
             lm_head,

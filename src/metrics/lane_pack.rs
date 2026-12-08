@@ -9,6 +9,8 @@ pub fn inflight() -> u64 { IN_FLIGHT.load(Relaxed) }
 /// pack, by reason. The arms are counted with the flag on or off (off: `packed` stays 0).
 pub const LANE_PACK_ARMS: [&str; 3] = ["packed", "serial", "shared_plain"];
 pub(super) static LANE_PACK_ROUNDS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+pub(super) static LANE_PACK_PREFILL_ROUNDS: AtomicU64 = AtomicU64::new(0);
+pub fn lane_pack_prefill_round() { LANE_PACK_PREFILL_ROUNDS.fetch_add(1, Relaxed); }
 pub(super) static LANE_PACK_SKIP: [AtomicU64; crate::lane_pack::Skip::ALL.len()] =
     [const { AtomicU64::new(0) }; crate::lane_pack::Skip::ALL.len()];
 /// S-B9-CF-PACK4S: LANE rounds served by packed verifies, by the lane's kind (two per packed

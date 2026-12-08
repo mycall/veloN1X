@@ -434,7 +434,8 @@ impl Exl3Scheduler {
         // guard, the shared-step scale) is the round's own.
         self.model.dev().synchronize()?;
         let mut ran = 0usize;
-        // S-B9-CF-PACK4: a prompt is mid-prefill for these steps — the decoding lanes do not pack
+        // Arms that borrow psc must yield while this flag is set. A qualified N1X
+        // pair can verify in sc/scp while the joiner's state remains in its own slot.
         self.in_prefill = true;
         for _ in 0..self.interleave {
             if self.fatal.is_some() || self.lanes.iter().all(|l| l.is_none()) { break; }

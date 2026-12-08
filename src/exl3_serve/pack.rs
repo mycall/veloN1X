@@ -38,6 +38,14 @@ impl Exl3Scheduler {
     pub(super) fn pack_plan(&mut self, slots: &[usize]) -> Option<crate::lane_pack::Plan> {
         use crate::lane_pack::{lane_block, LaneFacts, LaneView, Skip};
         if !self.lane_pack.on() || slots.len() < 2 { return None; }
+        // A joining prompt owns psc and its unadmitted slot. Pair drafting, verification
+        // and re-prime use only sc, scp and the two admitted slots. Keep the prefill flag
+        // set for every other arm (in particular the wide verifier which borrows psc).
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        let nested_pairs = self.in_prefill && self.tp.is_none() && self.model.n1x_prefill_pair;
+        #[cfg(not(all(windows, target_arch = "aarch64")))]
+        let nested_pairs = false;
+        let block_for_prefill = self.in_prefill && !nested_pairs;
         let views: Vec<LaneView> = slots.iter().map(|&s| {
             let l = self.lanes[s].as_ref().unwrap();
             let (k_pre, kd_reg) = self.round_depth(l.pos, l.max_new.saturating_sub(l.generated), l.think_room());
@@ -60,10 +68,11 @@ impl Exl3Scheduler {
             // the regime of p + kd; with --qsa-row-regime 0 a straddling round's regime depends
             // on w, which is only known after drafting: such a lane does not pack (and the boot
             // refuses that posture, PACK4-REVIEW B3). `lane_view` is the pure, unit-tested rule.
-            crate::lane_pack::lane_view(s, facts, l.pos, k_pre, kd_reg, self.in_prefill, self.pack_ready,
+            crate::lane_pack::lane_view(s, facts, l.pos, k_pre, kd_reg, block_for_prefill, self.pack_ready,
                                         &|p| self.model.qsa_live(p))
         }).collect();
-        let plan = crate::lane_pack::plan(self.lane_pack, &views, self.pack_rot);
+        let mode = if nested_pairs { crate::lane_pack::LanePack::Pairs } else { self.lane_pack };
+        let plan = crate::lane_pack::plan(mode, &views, self.pack_rot);
         if plan.is_some() { self.pack_rot += 1; }
         plan
     }
@@ -496,6 +505,7 @@ every busy lane of this step fails with it, and every later round runs the seria
             row0 += drafts[j].drafts.len() + 1;
         }
         self.pack_stats.in_round = false;
+        if self.in_prefill { crate::metrics::lane_pack_prefill_round(); }
         Ok(())
     }
 

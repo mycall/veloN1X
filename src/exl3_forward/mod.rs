@@ -597,6 +597,9 @@ pub struct FwdModel {
     embed_bf: bool,
     /// FP4L precision context (None = not an FP4-Local pack, or every lever at its f16 end).
     fxc: Option<fp4l_fwd::FxCtx>,
+    /// Allow compatible incumbents to share a verify between a joining prompt's prefill chunks.
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    pub(crate) n1x_prefill_pair: bool,
     layers: Vec<LayerDev>,
     hc_mixer: HcDev,
     lm_head: Quad,

@@ -246,6 +246,8 @@ pub fn render(engine_alive: bool) -> String {
     for (i, arm) in LANE_PACK_ARMS.iter().enumerate() {
         o.push_str(&format!("velogb10_lane_pack_rounds_total{{arm=\"{arm}\"}} {}\n", LANE_PACK_ROUNDS[i].load(Relaxed)));
     }
+    o.push_str("# HELP velogb10_lane_pack_prefill_rounds_total Completed packed verifies of incumbent decode lanes between a joining prompt's prefill chunks.\n# TYPE velogb10_lane_pack_prefill_rounds_total counter\n");
+    o.push_str(&format!("velogb10_lane_pack_prefill_rounds_total {}\n", LANE_PACK_PREFILL_ROUNDS.load(Relaxed)));
     o.push_str("# HELP velogb10_lane_pack_lane_rounds_total LANE rounds (one per request per packed verify: two per packed round) served by a packed speculative verify since boot, by the kind of request: sampled_real_q = a sampled request whose rows verify by the real-q ratio rule (--spec-sampling ratio, the default), sampled_match = a sampled request under --spec-sampling match, greedy = temperature 0. Always 0 with --lane-pack off.\n# TYPE velogb10_lane_pack_lane_rounds_total counter\n");
     for (i, kind) in LANE_PACK_KINDS.iter().enumerate() {
         o.push_str(&format!("velogb10_lane_pack_lane_rounds_total{{kind=\"{kind}\"}} {}\n", LANE_PACK_LANES[i].load(Relaxed)));

@@ -307,6 +307,9 @@ pub const REG: &[Opt] = &[
     Opt { flag: "graph-upload", env: "GB10_GRAPH_UPLOAD", ty: Ty::Flag, def: "off", cat: Cat::Dsv4, scope: Scope::Spmd, vis: Vis::Adv,
           help: "DSV4 graph upload" },
     #[cfg(all(windows, target_arch = "aarch64"))]
+    Opt { flag: "n1x-prefill-pair", env: "", ty: Ty::Bool, def: "on", cat: Cat::Spec, scope: Scope::Local, vis: Vis::Adv,
+          help: "Allow two compatible decoding lanes to share a speculative verify between another prompt's prefill chunks on native CC 12.1 with the FP4-Local DotH sidecar. Set off for the serial nested rounds." },
+    #[cfg(all(windows, target_arch = "aarch64"))]
     Opt { flag: "n1x-dense-key-append", env: "", ty: Ty::Bool, def: "on", cat: Cat::Exl3, scope: Scope::Local, vis: Vis::Adv,
           help: "Convert the dense QSA key head from FP16 directly into the BF16 slot cache. Set off to use full Q/K staging." },
     Opt { flag: "fp4l-e2m1", env: "", ty: Ty::Choice(&["cvt", "int"]), def: "cvt", cat: Cat::Exl3, scope: Scope::Spmd, vis: Vis::Adv,

@@ -366,16 +366,16 @@ pub(crate) fn lane_block(f: &LaneFacts) -> Option<Skip> {
 /// `pack_verify`'s `ensure!`s rest on it). `kd_reg` = the round depth after the window, budget and
 /// regime clamps (`round_depth`'s second value), `k_pre` = before the regime clamp, `qsa_live(p)` =
 /// is position `p` on the sparse side of the attention switch, `ready[sparse]` = the boot holds the
-/// packed family for that regime. Precedence of the reasons: a prefill in flight, then the lane's own
+/// packed family for that regime. Precedence of the reasons: a prefill that blocks packing, then the lane's own
 /// facts (`lane_block`), then a round that straddles the switch (`--qsa-row-regime 0` only), then a
 /// missing graph. The regime is the verify's LAST row's (p + depth, at least p + 1).
-pub(crate) fn lane_view(slot: usize, mut facts: LaneFacts, pos: usize, k_pre: usize, kd_reg: usize, in_prefill: bool,
+pub(crate) fn lane_view(slot: usize, mut facts: LaneFacts, pos: usize, k_pre: usize, kd_reg: usize, block_for_prefill: bool,
                         ready: [bool; 2], qsa_live: &dyn Fn(usize) -> bool) -> LaneView {
     let kd = kd_reg.min(PACK_DEPTH_MAX); // PACK4-REVIEW A4: a segment never brings more than a pair can hold
     facts.depth = kd;
     let sparse = qsa_live(pos + kd.max(1));
     let straddles = kd >= 1 && qsa_live(pos + 1) != sparse;
-    let block = if in_prefill { Some(Skip::Prefill) } else { lane_block(&facts) }
+    let block = if block_for_prefill { Some(Skip::Prefill) } else { lane_block(&facts) }
         .or(if straddles { Some(Skip::MixedRegime) } else { None })
         .or(if !ready[sparse as usize] { Some(Skip::NoGraph) } else { None });
     LaneView { slot, block, regime: sparse as u64, clamped: kd_reg < k_pre }

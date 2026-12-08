@@ -1,9 +1,14 @@
-//! Unit tests (module `lane_pack_wiring_tests`), moved out of the old inline block in `exl3_serve.rs`; the test text is unchanged.
-//! The module is declared in `mod.rs`; `use super::*` there resolves against the parent module as before.
+//! Lane-pack scheduler and forward-path wiring checks.
+
+// include_str! preserves each file's checkout line endings, including mixed LF/CRLF
+// within a concatenated module. Use one line ending for all function-boundary checks.
+macro_rules! wiring_source {
+    ($module:tt) => { src_text!($module).replace("\r\n", "\n") };
+}
 
     #[test]
     fn tp_is_refused_before_the_attach_on_both_ranks_and_in_build_serve() {
-        let src = src_text!("exl3_serve");
+        let src = wiring_source!("exl3_serve");
         let call = format!("lane_pack::{}(", "tp_refusal");
         assert_eq!(src.matches(call.as_str()).count(), 3, "build_serve (any TP rank) + the head and node entry points");
         // the head and node entry points refuse BEFORE tp_attach, build_serve before the model load
@@ -23,7 +28,7 @@
     /// round and fail every live lane. The packed path therefore clears the hand-off first.
     #[test]
     fn a_packed_round_never_takes_a_stale_reprime_handoff() {
-        let fwd = src_text!("exl3_forward");
+        let fwd = wiring_source!("exl3_forward");
         let pf = &fwd[fwd.find("pub fn pack_finish(&self").unwrap()..];
         let pf = &pf[..pf.find("\n    }\n").unwrap()];
         assert!(pf.find("rp.pending = None;").expect("the stale hand-off is cleared")
@@ -40,7 +45,7 @@
     /// cadence's serial fallback does not.
     #[test]
     fn a_packed_round_error_turns_the_arm_off_for_the_boot() {
-        let src = src_text!("exl3_serve");
+        let src = wiring_source!("exl3_serve");
         let sk = &src[src.find("fn step_packed(&mut self").unwrap()..];
         let sk = &sk[..sk.find("\n    }\n").unwrap()];
         assert!(sk.contains("std::mem::take(&mut self.pack_stats.in_round)") && sk.contains("self.pack_disable(group[0], group[1], &e)"));
@@ -63,11 +68,11 @@
     /// so the forward path never meets a group `pack_meta_slice` refuses.
     #[test]
     fn the_planner_and_the_pair_round_cap_the_depth_alike() {
-        let src = src_text!("exl3_serve");
+        let src = wiring_source!("exl3_serve");
         let pp = &src[src.find("fn pack_plan(&mut self").unwrap()..];
         let pp = &pp[..pp.find("\n    }\n").unwrap()];
-        assert!(pp.contains("crate::lane_pack::lane_view(s, facts, l.pos, k_pre, kd_reg, self.in_prefill, self.pack_ready"));
-        let lp = src_text!("lane_pack");
+        assert!(pp.contains("crate::lane_pack::lane_view(s, facts, l.pos, k_pre, kd_reg, block_for_prefill, self.pack_ready"));
+        let lp = wiring_source!("lane_pack");
         let lv = &lp[lp.find("pub(crate) fn lane_view(").unwrap()..];
         let lv = &lv[..lv.find("\n}\n").unwrap()];
         assert!(lv.contains("kd_reg.min(PACK_DEPTH_MAX)") && lv.contains("clamped: kd_reg < k_pre"));
@@ -78,11 +83,29 @@
         assert!(!sp.contains("self.mtp_k.min("), "the group round must not recompute a depth of its own");
     }
 
+    #[test]
+    fn nested_packing_uses_only_qualified_single_device_pairs_and_decode_scratch() {
+        let src = wiring_source!("exl3_serve");
+        let planner = &src[src.find("fn pack_plan(&mut self").unwrap()..];
+        let planner = &planner[..planner.find("\n    }\n").unwrap()];
+        assert!(planner.contains("#[cfg(all(windows, target_arch = \"aarch64\"))]\n        let nested_pairs = self.in_prefill && self.tp.is_none() && self.model.n1x_prefill_pair;"));
+        assert!(planner.contains("#[cfg(not(all(windows, target_arch = \"aarch64\")))]\n        let nested_pairs = false;"));
+        assert!(planner.contains("let block_for_prefill = self.in_prefill && !nested_pairs;"));
+        assert!(planner.contains("let mode = if nested_pairs { crate::lane_pack::LanePack::Pairs } else { self.lane_pack };"));
+        assert!(planner.contains("crate::lane_pack::plan(mode, &views, self.pack_rot)"));
+        let group = &src[src.find("fn step_group(&mut self").unwrap()..];
+        let group = &group[..group.find("\n    }\n").unwrap()];
+        assert!(!group.contains("self.psc"), "the joining prompt owns the prefill scratch");
+        assert!(group.find("self.pack_stats.in_round = false;").unwrap()
+            < group.find("if self.in_prefill { crate::metrics::lane_pack_prefill_round(); }").unwrap(),
+            "only completed nested rounds advance the counter");
+    }
+
     /// PACK4-REVIEW B2: the packed precapture decides nothing from a free-memory delta; a capture
     /// that did not land still fails the boot, per graph.
     #[test]
     fn the_packed_precapture_has_no_memory_delta_cap() {
-        let fwd = src_text!("exl3_forward");
+        let fwd = wiring_source!("exl3_forward");
         let pc = &fwd[fwd.find("pub fn pack_precapture(&self").unwrap()..];
         let pc = &pc[..pc.find("\n    }\n").unwrap()];
         assert!(!pc.contains("1usize << 30") && !pc.contains("precapture cap"), "no cuMemGetInfo-delta cap");
@@ -92,7 +115,7 @@
     /// S-B9-CF-PACK5: the packed round's lockstep points, in source order.
     #[test]
     fn the_packed_round_runs_its_lockstep_points_in_order() {
-        let src = src_text!("exl3_serve");
+        let src = wiring_source!("exl3_serve");
         let sp = &src[src.find("fn step_group(&mut self").unwrap()..];
         let sp = &sp[..sp.find("\n    }\n").unwrap()];
         let at = |pat: &str| sp.find(pat).unwrap_or_else(|| panic!("missing in step_group: {pat}"));
@@ -111,7 +134,7 @@
         let sk = &src[src.find("fn step_packed(&mut self").unwrap()..];
         let sk = &sk[..sk.find("\n    }\n").unwrap()];
         assert!(sk.contains("self.pack_disable(group[0], group[1], &e)"));
-        let fwd = src_text!("exl3_forward");
+        let fwd = wiring_source!("exl3_forward");
         let pf = &fwd[fwd.find("pub fn pack_finish(&self").unwrap()..];
         let pf = &pf[..pf.find("\n    }\n").unwrap()];
         assert!(pf.find("rp.pending = None;").unwrap() < pf.find("self.head_reprime(sc, head, d.slot").unwrap(),
@@ -120,7 +143,7 @@
 
     #[test]
     fn the_packed_arm_sits_behind_the_flag_and_in_front_of_the_serial_loops() {
-        let src = src_text!("exl3_serve");
+        let src = wiring_source!("exl3_serve");
         // the arms live in `step_rounds`; `step` is the wrapper that publishes after any of them
         let st = &src[src.find("fn step_rounds_rest(&mut self, slots: Vec<usize>, mtp_on: bool) -> Result<()>").unwrap()..]; // LANEWIDE: today's arms
         let st = &st[..st.find("\n    }\n").unwrap()];
@@ -143,7 +166,7 @@
     /// leave the served scratch before the second lane's chain overwrites them.
     #[test]
     fn a_pair_stages_drafts_and_hands_off_per_lane_in_order() {
-        let src = src_text!("exl3_serve");
+        let src = wiring_source!("exl3_serve");
         let src = &src[..src.find("mod lane_pack_wiring_tests").unwrap()]; // the code, not these pins
         let sp = &src[src.find("fn step_group(&mut self").unwrap()..];
         let sp = &sp[..sp.find("\n    }\n").unwrap()];
@@ -166,7 +189,7 @@
 
     #[test]
     fn the_packed_verify_stages_per_row_samplers_and_picks_the_family() {
-        let fwd = src_text!("exl3_forward");
+        let fwd = wiring_source!("exl3_forward");
         assert_eq!(fwd.matches("rq_list: dev.htod_sync_copy(&vec![u32::MAX; crate::lane_pack::rq_list_rows(w) * crate::wp24::RQ_ROW])?").count(), 1,
                    "the list is sized from the scratch width");
         assert!(!fwd.contains("vec![u32::MAX; (MTP_MAX_K + 1) * crate::wp24::RQ_ROW]"), "the 8-row list is gone");
