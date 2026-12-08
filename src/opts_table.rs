@@ -306,6 +306,9 @@ pub const REG: &[Opt] = &[
           help: "DSV4 graph: skip node updates" },
     Opt { flag: "graph-upload", env: "GB10_GRAPH_UPLOAD", ty: Ty::Flag, def: "off", cat: Cat::Dsv4, scope: Scope::Spmd, vis: Vis::Adv,
           help: "DSV4 graph upload" },
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    Opt { flag: "n1x-dense-key-append", env: "", ty: Ty::Bool, def: "on", cat: Cat::Exl3, scope: Scope::Local, vis: Vis::Adv,
+          help: "Convert the dense QSA key head from FP16 directly into the BF16 slot cache. Set off to use full Q/K staging." },
     Opt { flag: "fp4l-e2m1", env: "", ty: Ty::Choice(&["cvt", "int"]), def: "cvt", cat: Cat::Exl3, scope: Scope::Spmd, vis: Vis::Adv,
           help: "FP4-Local packs: the E2M1 decode inside the NVFP4 expert kernels — cvt (the SM12x cvt.rn.f16x2.e2m1x2, default) or int (the exact integer twin; A/B and fallback). Both produce the same f16 bits. Rides TpConfig" },
     #[cfg(all(windows, target_arch = "aarch64"))]

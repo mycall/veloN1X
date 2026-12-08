@@ -78,6 +78,22 @@ extern "C" __global__ void xq_qsa_h2b(__nv_bfloat16* __restrict__ out, const __h
     for (; i < n; i += gs) out[i] = xq_f2b(xq_h2f(in[i]));
 }
 
+#ifdef _WIN32
+// Dense rows only consume the trailing key head. Match xq_qsa_h2b's exact
+// conversion (including NaNs) and qsa_key_write_b's per-slot window guard.
+extern "C" __global__ void xq_qsa_dense_key_append(__nv_bfloat16* __restrict__ keys,
+        const __half* __restrict__ qk, const int* pos, const int* slots,
+        int stride, int pitch, int hd, int rows) {
+    XQ_PDL_ENTRY();
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)rows * hd) return;
+    const int row = (int)(i / hd), d = (int)(i % hd), col = pos[row];
+    if (col < 0 || col >= stride) return;
+    keys[((long long)slots[row] * stride + col) * hd + d] =
+        xq_f2b(xq_h2f(qk[(long long)row * pitch + (pitch - hd) + d]));
+}
+#endif
+
 // ---- 1b. EXL27C-DF2 (fwd): the DFlash2 tap capture for the EXL3 f32 residual staging.
 //
 // The NVFP4 trunk taps hidden_states[l+1] with a plain bf16->bf16 2D D2D

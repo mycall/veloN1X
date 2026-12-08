@@ -158,6 +158,36 @@ impl FwdModel {
         }
     }
 
+    /// Append a dense indexer projection's trailing key head. Sparse scoring
+    /// separately stages all Q/K heads before normalizing the query columns.
+    pub(super) fn qsa_write_dense_keys(&self, l: &Launcher, keys: u64, qk: &CudaSlice<u16>,
+                     staged: &mut CudaSlice<u16>, positions: &CudaSlice<i32>, slots: &CudaSlice<i32>,
+                     rows: usize) -> Result<()> {
+        let hd = self.cfg.indexer_head_dim;
+        let pitch = (self.cfg.indexer_n_heads + 1) * hd;
+        let grid = ((rows * hd).div_ceil(256) as u32, 1, 1);
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        {
+            static DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *DIRECT.get_or_init(|| {
+                let opt = crate::opt!("n1x-dense-key-append");
+                crate::opts::is_on_value(crate::opts::get(opt).as_deref().unwrap_or(opt.def().def))
+            }) {
+                xqlaunch!(l, "xq_qsa_dense_key_append", grid, (256, 1, 1), 0,
+                        (keys, qk, positions, slots, self.max_pos as i32, pitch as i32, hd as i32, rows as i32))?;
+                static ANNOUNCE: std::sync::Once = std::sync::Once::new();
+                ANNOUNCE.call_once(|| eprintln!("[N1X] dispatched xq_qsa_dense_key_append for dense QSA keys"));
+                return Ok(());
+            }
+        }
+        let n = rows * pitch;
+        xqlaunch!(l, "xq_qsa_h2b", (n.div_ceil(256).max(1) as u32, 1, 1), (256, 1, 1), 0,
+                  (&mut *staged, qk, n as i64))?;
+        gblaunch!(l, "qsa_key_write_b", grid, (256, 1, 1), 0,
+                  (keys, &*staged, positions, slots, self.max_pos as i32, 0i32,
+                   pitch as i32, (pitch - hd) as i32, hd as i32, rows as i32))
+    }
+
     /// `idx_pre`: sc.qsa_qk already holds this step's indexer projection (W4/DENSE attention group,
     /// attn_in_chains — the same exl3 chain, same bits), so the chain is not re-run here.
     pub(super) fn qsa_keys_append_dense(&self, l: &Launcher, sc: &mut Scratch, a: &AttnLayer, att_i: usize, m: usize,
@@ -172,12 +202,7 @@ impl FwdModel {
         if !idx_pre {
             exl3_chain(l, &ix.qk, &sc.x, &mut sc.chain_xh, &mut sc.chain_yraw, &mut sc.qsa_qk, m, &sc.chain_ws)?;
         }
-        let ncnv = (m * qk_dim) as i64;
-        xqlaunch!(l, "xq_qsa_h2b", ((((ncnv + 255) / 256).max(1)) as u32, 1, 1), (256, 1, 1), 0,
-                  (&mut sc.qsa_qkb, &sc.qsa_qk, ncnv))?;
-        gblaunch!(l, "qsa_key_write_b", ((m * hdx).div_ceil(256) as u32, 1, 1), (256, 1, 1), 0,
-                  (keys_p, &sc.qsa_qkb, &sc.pos, &sc.slot_ids, self.max_pos as i32, 0i32,
-                   qk_dim as i32, (heads * hdx) as i32, hdx as i32, m as i32))?;
+        self.qsa_write_dense_keys(l, keys_p, &sc.qsa_qk, &mut sc.qsa_qkb, &sc.pos, &sc.slot_ids, m)?;
         if let (Some(pool_p), Some(params)) = (self.qsa_pool_p(att_i), ix.params.as_ref()) {
             let nblk_stride = (self.max_pos / cfg.indexer_compress_ratio).max(1);
             let geom: u64 = crate::gpu::pack_qsa_geom(self.max_pos, 0, nblk_stride);
@@ -205,12 +230,7 @@ impl FwdModel {
         // indexer quad (2560x640) always fits the trunk-sized recon staging.
         let rb = self.recon_bufs(psc);
         exl3_chain_rb(l, &ix.qk, &psc.x, &mut psc.chain_xh, &mut psc.chain_yraw, &mut psc.qsa_qk, c, &psc.chain_ws, &rb)?;
-        let ncnv = (c * qk_dim) as i64;
-        xqlaunch!(l, "xq_qsa_h2b", ((((ncnv + 255) / 256).max(1)) as u32, 1, 1), (256, 1, 1), 0,
-                  (&mut psc.qsa_qkb, &psc.qsa_qk, ncnv))?;
-        gblaunch!(l, "qsa_key_write_b", ((c * hdx).div_ceil(256) as u32, 1, 1), (256, 1, 1), 0,
-                  (keys_p, &psc.qsa_qkb, &psc.pos_rows, &psc.slot_rows, self.max_pos as i32, 0i32,
-                   qk_dim as i32, (heads * hdx) as i32, hdx as i32, c as i32))?;
+        self.qsa_write_dense_keys(l, keys_p, &psc.qsa_qk, &mut psc.qsa_qkb, &psc.pos_rows, &psc.slot_rows, c)?;
         self.qsa_pool_range(l, a, att_i, keys_p, slot, pos0, c)?;
         Ok(())
     }

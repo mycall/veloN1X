@@ -41,6 +41,9 @@ foreach ($module in $modules) {
             $expected[$name] = $nativeEntries[$name]
         }
     }
+    if ($module.Name -ceq 'exl3_bench.ptx') {
+        $expected['xq_qsa_dense_key_append'] = (@($ptr) * 4 + @($int32) * 4) -join ', '
+    }
     $windows = Get-Signatures (Join-Path $PtxDir $module.Name)
     if ($expected.Count -ne $windows.Count) { throw "$($module.Name) entry count differs" }
     foreach ($name in $expected.Keys) {

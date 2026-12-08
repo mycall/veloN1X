@@ -409,6 +409,8 @@ pub(crate) const MODULE_FNS: &[&str] = &[
     "xq_moe_coop_b",
     // S-A3-i: QSA selection + sparse attention chain (kernels/exl3_bench.cu).
     "xq_qsa_h2b",
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    "xq_qsa_dense_key_append",
     // EXL27C-DF2 (fwd): the DFlash2 EXL3 tap capture + the boot-time head transpose.
     "xq_df2_tap_cvt",
     "xq_df2_transpose_f16",

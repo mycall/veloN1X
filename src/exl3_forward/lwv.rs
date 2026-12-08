@@ -444,11 +444,7 @@ impl FwdModel {
         anyhow::ensure!(psc.qsa_qk.len() >= r * qk_dim && psc.qsa_qkb.len() >= r * qk_dim, "wide verify: indexer buffers narrower than {r} rows");
         let rb = self.recon_bufs(psc);
         exl3_chain_rb(l, &ix.qk, &psc.x, &mut psc.chain_xh, &mut psc.chain_yraw, &mut psc.qsa_qk, r, &psc.chain_ws, &rb)?;
-        let ncnv = (r * qk_dim) as i64;
-        xqlaunch!(l, "xq_qsa_h2b", ((((ncnv + 255) / 256).max(1)) as u32, 1, 1), (256, 1, 1), 0, (&mut psc.qsa_qkb, &psc.qsa_qk, ncnv))?;
-        gblaunch!(l, "qsa_key_write_b", ((r * hdx).div_ceil(256) as u32, 1, 1), (256, 1, 1), 0,
-                  (keys_p, &psc.qsa_qkb, &psc.pos_rows, &psc.slot_rows, self.max_pos as i32, 0i32,
-                   qk_dim as i32, (heads * hdx) as i32, hdx as i32, r as i32))?;
+        self.qsa_write_dense_keys(l, keys_p, &psc.qsa_qk, &mut psc.qsa_qkb, &psc.pos_rows, &psc.slot_rows, r)?;
         for sg in segs {
             self.qsa_pool_range(l, a, att_i, keys_p, sg[0] as usize, sg[3] as usize, sg[2] as usize)?;
         }
