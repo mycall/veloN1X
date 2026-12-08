@@ -68,6 +68,9 @@ try {
         if ($LASTEXITCODE) { throw "$case failed" }
     }
     if ($StageRuntime) {
+        $driverTests = Join-Path (Resolve-Path target).Path 'n1x-driver-checks'
+        & "$PSScriptRoot/../tests/n1x/driver_checks.cmd" $ptx[0].DirectoryName $driverTests
+        if ($LASTEXITCODE) { throw 'Native CUDA indexer or plain decode staging checks failed' }
         $pack=(Resolve-Path -LiteralPath $ModelDir).Path
         $stage=(New-Item -ItemType Directory -Force ("target/N1X runtime " + [char]0x03a9)).FullName
         $image=Join-Path $stage 'gb10_inference.exe'

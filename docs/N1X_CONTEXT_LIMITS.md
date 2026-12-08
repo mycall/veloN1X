@@ -159,6 +159,31 @@ The DotH smoke used a 96 GiB carveout, one active client, the Concurrent profile
 
 Base with PTX and DotH with cubin each answered all eight reasoning cases correctly and matched all 998 archived generated token IDs, including the 3,451-token prompt that crosses the sparse-attention threshold. DotH exercised 72 packed verification rounds. Both packs recorded six interleaved decode steps. [Quality and token checks](../scripts/test_n1x_expert_quality.ps1)
 
+### FP4 decode, dense indexer keys and host staging
+
+For expert decode and speculative verification, both the offline cubin and driver-compiled PTX matched the unfused down-projection input on 10,444,800 FP16 values per image. The test used real checkpoint weights, widths 1–16, overlapping and disjoint expert selections, large inputs, signed zeros and subnormals. Inactive expert slots and output guards stayed intact. The fused CUDA kernel used 64 registers per thread, 1 KiB of shared memory, zero spills and up to eight resident 128-thread blocks per SM. [Stored-weight probe](../src/exl3_forward/fp4l_fwd/probe_gpu/decode_gu.rs)
+
+The native qualification used the 48-SM N1X with its 96 GiB carveout. A CUDA driver test compared the new dense key writer with the two original kernels on all 65,536 FP16 bit patterns, including signed zeros, infinities and NaNs. Alternating two slots across positions 2,051–2,052 produced identical raw keys, pooled keys, 2,064 FP32 block scores, 8,194 active selected indices and four selection lengths. Out-of-range positions and unwritten guards also matched. Both tested GPU modules reported build ID `4e3f1af86d2381f1`. [Dense key append](../src/exl3_forward/attn.rs)
+
+An isolated CUDA-event comparison measured the key append with the same buffers and warmed CUDA graphs. At one row the median fell from 1.852 to 0.940 µs. At four mixed-slot rows it fell from 1.884 to 0.971 µs. At 1,024 contiguous rows it fell from 7.920 to 1.900 µs, and at 1,024 mixed-slot rows from 7.921 to 1.903 µs. Across five shapes the new append was faster in 59 of 60 pairs, alternating which implementation ran first. These times cover the append on the GPU. The table below reports complete serving requests. [Key conversion and selection regression](../tests/n1x/dense_keys.cpp)
+
+An independent native CUDA test exercised the legacy copy stream and blocking compute stream used by plain decode. It passed 16 eager runs and 112 graph replays at widths 1–16, including partial batches, zero padding, slot reuse and ordered recovery after a failed enqueue. The host uses the pinned buffer already allocated for each scratch object. [Staging and ordered readback](../src/exl3_forward/forward_step.rs) · [Driver tests](../tests/n1x/driver_checks.cmd)
+
+The short serving comparison used one executable, a fresh server per setting, four configured lanes and one active client. Each server ran the same three uncached PP2048/TG128 requests with the same short warm-up before each request. The controls used `--n1x-fuse-expert-decode off --n1x-dense-key-append off --wp05-off step`. The default runs omitted all three options. Base used PTX with MTP disabled. DotH used cubin with MTP enabled. The served executable's SHA-256 was `7c696820cefea049ddbb83b61a063530fdae5e329c6fa5d3b5f5cec5b38c5267`. [Workload](../scripts/bench_n1x.ps1)
+
+| Pack and enabled changes | Median prefill tok/s | Decode tok/s in request order | Median wall seconds |
+|---|---:|---|---:|
+| Base, all three off | 1,585.9 | 23.33 / 26.96 / 30.10 | 6.041 |
+| Base, pinned staging | 1,588.9 | 23.78 / 30.05 / 30.09 | 5.547 |
+| Base, pinned staging and dense keys | 1,518.8 | 23.03 / 29.71 / 29.73 | 5.661 |
+| Base, all three on | 1,575.0 | 23.04 / 30.04 / 30.04 | 5.567 |
+| DotH, all three off | 1,573.8 | 32.33 / 49.32 / 55.06 | 3.874 |
+| DotH, all three on | 1,579.8 | 32.07 / 50.45 / 55.10 | 3.827 |
+
+The final requests differ by 0.06 decode tok/s on Base and 0.04 on DotH. Rates changed more between early and later requests on each server. The three-request medians therefore give little evidence for a sustained decode improvement. All 18 timed requests recalled the key and reproduced their pack's control answer.
+
+With all three defaults enabled, each pack answered all eight thinking cases correctly, matched the 998 archived token IDs and reproduced 512 further IDs across code, prose, multi-turn and long-prompt fixtures. The reasoning suite included a 3,451-token prompt crossing the sparse-attention threshold, with six interleaved decode steps on each pack and 71 packed verification rounds on DotH. Base also reproduced its earlier answer after cancellation and slot reuse. [Token verification](../scripts/test_n1x_expert_quality.ps1) · [Fixture comparison](../scripts/compare_n1x_tokens.ps1)
+
 ### Previous native release trials
 
 The local test adapter was the 48-SM `10DE:2E03` RTX Spark N1X running Windows build 28000 and NVIDIA driver 621.47. Both native release-profile binaries report v0.8.3 and kernel build `3a4cc17a1be80264`.
