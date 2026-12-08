@@ -28,7 +28,7 @@ try {
     $shard = Get-ChildItem -LiteralPath $ModelDir -File -Recurse -Filter '*.safetensors' | Where-Object Length -ge (4GB+4096) | Select-Object -First 1
     if (!$shard) { throw "Expected a shard over 4 GiB in $ModelDir" }
     # Exercise the AArch64 NEON implementation and its scalar tails in the real module.
-    & rustc --edition=2021 --target aarch64-pc-windows-msvc --test --extern "anyhow=$($anyhow.FullName)" src/bf12.rs -o target/n1x_bf12_tests.exe
+    & rustc --edition=2021 --target aarch64-pc-windows-msvc --test --extern "anyhow=$($anyhow.FullName)" tests/n1x/bf12.rs -o target/n1x_bf12_tests.exe
     if ($LASTEXITCODE) { throw 'Could not compile native BF12 tests' }
     & target/n1x_bf12_tests.exe
     if ($LASTEXITCODE) { throw 'Native BF12 tests failed' }

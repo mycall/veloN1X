@@ -2,6 +2,8 @@
 
 The largest differences were workload-specific. On AC the laptop produced 88.4 tok/s on greedy code and 39.9 on sampled story with the DotH draft head active. The corresponding single-GB10 ledger entries were 40.7 and 35.0. GB10 led on the long-context cell. The tables below give the plain control, the power comparison and the evidence behind the 97 GiB CUDA memory test.
 
+For native N1X capacity by client count, see the [C1/C2/C4/C8 context measurements and Windows release qualification](N1X_CONTEXT_LIMITS.md).
+
 ## Measurement conditions
 
 December 8, 2026. The Windows runs used the native ARM64 release executable built from `3f81241c`, an RTX Spark N1X (PCI device `2E03`, 48 SMs), driver 621.47 and CUDA 13.5. Windows reported the Balanced power scheme. The benchmark used the local DotH directory at Hugging Face revision `7904531c3080aa486c51011d3d4161de1ad94e3f`. Its 843,843,256-byte sidecar has SHA-256 `3e268ee64627bde096323810914e75e1fafc64a0308ecc1e4f2d0b3a998baa25`. Both the plain and speculative cases used this directory. The local DotH tokenizer SHA-256 was `0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3` and the weight-map index SHA-256 was `5fa166bbb1cf25adda455117563efa72a2072272001f459eedece131ffc913e1`. The base directory was separately smoke-tested at revision `b9ce18a6887e18c089fdea8509a33e63429a3300`.

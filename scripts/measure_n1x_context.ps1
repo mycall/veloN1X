@@ -15,6 +15,21 @@ $trained=(Get-Content -Raw -LiteralPath "$pack/config.json" | ConvertFrom-Json).
 if (!$trained -or $trained -gt 262144) { throw 'Expected a Qwen3.8 Flash-Next pack with a supported trained window' }
 $listeners=[Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
 if ($listeners.Port -contains $Port) { throw "Port $Port is occupied" }
+$manifest=Join-Path $out 'manifest.json'
+if (Get-ChildItem -LiteralPath $out -Force | Select-Object -First 1) { throw "Output directory is not empty: $out" }
+$binary=[IO.File]::OpenRead($exe)
+$sha=[Security.Cryptography.SHA256]::Create()
+try { $digest=[BitConverter]::ToString($sha.ComputeHash($binary)).Replace('-','').ToLowerInvariant() }
+finally { $sha.Dispose(); $binary.Dispose() }
+[ordered]@{
+    started_utc=[DateTime]::UtcNow.ToString('o')
+    windows_build=[Environment]::OSVersion.Version.ToString()
+    executable_sha256=$digest
+    model_directory=(Split-Path -Leaf $pack)
+    trained_context=$trained
+    clients=$Clients
+} | ConvertTo-Json | Set-Content -Encoding utf8 -LiteralPath $manifest
+$unserved=@()
 foreach ($width in $Clients) {
     for ($ctx=$trained; $ctx -ge 4096; $ctx-=4096) {
         $dir=Join-Path $out "c$width-$ctx"
@@ -76,5 +91,6 @@ foreach ($width in $Clients) {
         [pscustomobject]@{clients=$width;context=$ctx;result='served'} | Export-Csv -Append "$out/admission.csv"
         break
     }
-    if ($ctx -lt 4096) { throw "No context of at least 4096 tokens admitted at C$width" }
+    if ($ctx -lt 4096) { $unserved+=$width }
 }
+if ($unserved.Count) { throw "No context of at least 4096 tokens admitted at client counts: $($unserved -join ', '). See admission.csv." }
