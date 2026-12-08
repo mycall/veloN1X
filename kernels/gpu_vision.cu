@@ -53,8 +53,8 @@ extern "C" __global__ void vision_layernorm(float* out, const float* x, const fl
     extern __shared__ float s_ln[];
     float* rmean = s_ln;            // [bdim]
     float* rvar = s_ln + bdim;      // [bdim]
-    const float* xr = x + (long)row * D;
-    float* yr = out + (long)row * D;
+    const float* xr = x + (int64_t)row * D;
+    float* yr = out + (int64_t)row * D;
 
     float msum = 0.0f;
     for (int i = tid; i < D; i += bdim) msum += xr[i];
@@ -123,15 +123,15 @@ __device__ void vision_attn_impl(const float* qkv, const float* cos, const float
     int warp = threadIdx.x / 32;
     int lane = threadIdx.x % 32;
     int nwarps = blockDim.x / 32;
-    long q = (long)qb * nwarps + warp;
+    int64_t q = (int64_t)qb * nwarps + warp;
     if (q >= N) return;
 
-    const float* qrow = qkv + (long)q * 3 * hidden + (long)h * hd;
+    const float* qrow = qkv + (int64_t)q * 3 * hidden + (int64_t)h * hd;
     float qo[DIPL];
     #pragma unroll
     for (int c = 0; c < DIPL; ++c) {
         int d = lane + c * 32;
-        if (d < HD) qo[c] = qrow[d] * cos[(long)q * hd + d] + v_rot_half(qrow, d, hd) * sin[(long)q * hd + d];
+        if (d < HD) qo[c] = qrow[d] * cos[(int64_t)q * hd + d] + v_rot_half(qrow, d, hd) * sin[(int64_t)q * hd + d];
         else qo[c] = 0.0f;
     }
     float oa[DIPL];
@@ -140,14 +140,14 @@ __device__ void vision_attn_impl(const float* qkv, const float* cos, const float
     float m = -INFINITY, l = 0.0f;
 
     for (int j = 0; j < N; ++j) {
-        const float* kbase = qkv + (long)j * 3 * hidden + (long)h * hd;
+        const float* kbase = qkv + (int64_t)j * 3 * hidden + (int64_t)h * hd;
         float partial = 0.0f;
         #pragma unroll
         for (int c = 0; c < DIPL; ++c) {
             int d = lane + c * 32;
             if (d < HD) {
                 float kv = kbase[hidden + d];
-                float kr = kv * cos[(long)j * hd + d] + v_rot_half(kbase + hidden, d, hd) * sin[(long)j * hd + d];
+                float kr = kv * cos[(int64_t)j * hd + d] + v_rot_half(kbase + hidden, d, hd) * sin[(int64_t)j * hd + d];
                 partial += qo[c] * kr;
             }
         }
@@ -167,7 +167,7 @@ __device__ void vision_attn_impl(const float* qkv, const float* cos, const float
     #pragma unroll
     for (int c = 0; c < DIPL; ++c) {
         int d = lane + c * 32;
-        if (d < HD) out[(long)q * heads * hd + (long)h * hd + d] = oa[c] / l;
+        if (d < HD) out[(int64_t)q * heads * hd + (int64_t)h * hd + d] = oa[c] / l;
     }
 }
 
@@ -185,14 +185,14 @@ __device__ void vision_attn_generic_dev(const float* qkv, const float* cos, cons
     int warp = threadIdx.x / 32;
     int lane = threadIdx.x % 32;
     int nwarps = blockDim.x / 32;
-    long q = (long)qb * nwarps + warp;
+    int64_t q = (int64_t)qb * nwarps + warp;
     if (q >= N) return;
 
-    const float* qrow = qkv + (long)q * 3 * hidden + (long)h * hd;
+    const float* qrow = qkv + (int64_t)q * 3 * hidden + (int64_t)h * hd;
     float qo[GDIPL];
     for (int c = 0; c < GDIPL; ++c) {
         int d = lane + c * 32;
-        if (d < hd) qo[c] = qrow[d] * cos[(long)q * hd + d] + v_rot_half(qrow, d, hd) * sin[(long)q * hd + d];
+        if (d < hd) qo[c] = qrow[d] * cos[(int64_t)q * hd + d] + v_rot_half(qrow, d, hd) * sin[(int64_t)q * hd + d];
         else qo[c] = 0.0f;
     }
     float oa[GDIPL];
@@ -200,13 +200,13 @@ __device__ void vision_attn_generic_dev(const float* qkv, const float* cos, cons
     float m = -INFINITY, l = 0.0f;
 
     for (int j = 0; j < N; ++j) {
-        const float* kbase = qkv + (long)j * 3 * hidden + (long)h * hd;
+        const float* kbase = qkv + (int64_t)j * 3 * hidden + (int64_t)h * hd;
         float partial = 0.0f;
         for (int c = 0; c < GDIPL; ++c) {
             int d = lane + c * 32;
             if (d < hd) {
                 float kv = kbase[hidden + d];
-                float kr = kv * cos[(long)j * hd + d] + v_rot_half(kbase + hidden, d, hd) * sin[(long)j * hd + d];
+                float kr = kv * cos[(int64_t)j * hd + d] + v_rot_half(kbase + hidden, d, hd) * sin[(int64_t)j * hd + d];
                 partial += qo[c] * kr;
             }
         }
@@ -224,7 +224,7 @@ __device__ void vision_attn_generic_dev(const float* qkv, const float* cos, cons
     if (l <= 0.0f) l = 1.0f;
     for (int c = 0; c < GDIPL; ++c) {
         int d = lane + c * 32;
-        if (d < hd) out[(long)q * heads * hd + (long)h * hd + d] = oa[c] / l;
+        if (d < hd) out[(int64_t)q * heads * hd + (int64_t)h * hd + d] = oa[c] / l;
     }
 }
 
@@ -253,18 +253,18 @@ extern "C" __global__ void vision_rope_split_transpose(const float* qkv, const f
                                                        const float* sin,
                                                        float* qo, float* ko, float* vo,
                                                        int N, int heads, int hidden, int hd) {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    long total = (long)N * heads * hd;
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)N * heads * hd;
     if (i >= total) return;
     int d = (int)(i % hd);
-    long r = i / hd;
+    int64_t r = i / hd;
     int tq = (int)(r % N);
     int h = (int)(r / N);
-    const float* row = qkv + (long)tq * 3 * hidden + (long)h * hd;
+    const float* row = qkv + (int64_t)tq * 3 * hidden + (int64_t)h * hd;
     float qv = row[d];
-    qo[i] = qv * cos[(long)tq * hd + d] + v_rot_half(row, d, hd) * sin[(long)tq * hd + d];
+    qo[i] = qv * cos[(int64_t)tq * hd + d] + v_rot_half(row, d, hd) * sin[(int64_t)tq * hd + d];
     float kv = row[hidden + d];
-    ko[i] = kv * cos[(long)tq * hd + d] + v_rot_half(row + hidden, d, hd) * sin[(long)tq * hd + d];
+    ko[i] = kv * cos[(int64_t)tq * hd + d] + v_rot_half(row + hidden, d, hd) * sin[(int64_t)tq * hd + d];
     vo[i] = row[2 * hidden + d];
 }
 
@@ -274,20 +274,20 @@ extern "C" __global__ void vision_softmax_rows(float* s, int N) {
     int tq = blockIdx.x * blockDim.x + threadIdx.x;
     if (tq >= N) return;
     float m = -INFINITY;
-    for (int tk = 0; tk < N; ++tk) m = fmaxf(m, s[tq + (long)tk * N]);
+    for (int tk = 0; tk < N; ++tk) m = fmaxf(m, s[tq + (int64_t)tk * N]);
     float l = 0.0f;
-    for (int tk = 0; tk < N; ++tk) { float e = __expf(s[tq + (long)tk * N] - m); s[tq + (long)tk * N] = e; l += e; }
+    for (int tk = 0; tk < N; ++tk) { float e = __expf(s[tq + (int64_t)tk * N] - m); s[tq + (int64_t)tk * N] = e; l += e; }
     float inv = (l > 0.0f) ? 1.0f / l : 1.0f;
-    for (int tk = 0; tk < N; ++tk) s[tq + (long)tk * N] *= inv;
+    for (int tk = 0; tk < N; ++tk) s[tq + (int64_t)tk * N] *= inv;
 }
 
 // Write one head's attention output O [N, hd] column-major (o[tq + d*N]) into the token-major
 // `out` [N, hidden] (out[tq*hidden + h*hd + d]).
 extern "C" __global__ void vision_o_write(const float* o, float* out, int N, int hidden, int hd, int h) {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    long total = (long)N * hd;
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)N * hd;
     if (i >= total) return;
     int tq = (int)(i % N);
     int d = (int)(i / N);
-    out[(long)tq * hidden + (long)h * hd + d] = o[i];
+    out[(int64_t)tq * hidden + (int64_t)h * hd + d] = o[i];
 }

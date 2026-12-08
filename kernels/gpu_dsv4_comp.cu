@@ -69,8 +69,8 @@ __device__ __forceinline__ float dsv4c_fp8_to_f32(uint8_t c) {
 //    −inf). n = coff·ratio · coff·head_dim elements per tensor.
 // ============================================================================
 extern "C" __global__ void __launch_bounds__(256)
-dsv4_comp_state_init_b(float* __restrict__ kv_state, float* __restrict__ score_state, long n) {
-    const long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
+dsv4_comp_state_init_b(float* __restrict__ kv_state, float* __restrict__ score_state, int64_t n) {
+    const int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
     if (i >= n) return;
     kv_state[i] = 0.0f;
     score_state[i] = -INFINITY;
@@ -401,9 +401,9 @@ dsv4_comp_act_quant_g64s_b(const __nv_bfloat16* __restrict__ x, uint8_t* __restr
 extern "C" __global__ void __launch_bounds__(256)
 dsv4_comp_copy_rows_b(__nv_bfloat16* __restrict__ dst, int dst_row0,
                       const __nv_bfloat16* __restrict__ src, int rows, int d) {
-    const long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
-    if (i >= (long)rows * d) return;
-    dst[((long)dst_row0 * d) + i] = src[i];
+    const int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    if (i >= (int64_t)rows * d) return;
+    dst[((int64_t)dst_row0 * d) + i] = src[i];
 }
 
 // 5d. dsv4_comp_wscale_b — indexer head weights: w ← bf16(f32(w)·scale) (bf16 mul,
@@ -596,8 +596,8 @@ dsv4_comp_index_score_fp4_b(const __nv_bfloat16* __restrict__ q,
 // ============================================================================
 extern "C" __global__ void __launch_bounds__(256)
 dsv4_comp_idx_remask_b(int* __restrict__ idx, int s, int k, int start_pos, int ratio, int nblocks, int offset) {
-    const long f = blockIdx.x * (long)blockDim.x + threadIdx.x;
-    if (f >= (long)s * k) return;
+    const int64_t f = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    if (f >= (int64_t)s * k) return;
     const int v = idx[f];
     const int lim = min(nblocks, (int)(start_pos + (int)(f / k) + 1) / ratio);
     idx[f] = (v >= lim) ? -1 : (v + offset);
@@ -647,8 +647,8 @@ dsv4_comp_gemm_tc_b(float* __restrict__ out, const __nv_bfloat16* __restrict__ x
 extern "C" __global__ void __launch_bounds__(256)
 dsv4_score_gather_b(float* __restrict__ gathered, const float* __restrict__ scores,
                     const int* __restrict__ idx, int s, int m, int nb) {
-    const long f = blockIdx.x * (long)blockDim.x + threadIdx.x;
-    if (f >= (long)s * m) return;
+    const int64_t f = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    if (f >= (int64_t)s * m) return;
     const int row = (int)(f / m), j = (int)(f % m), gi = idx[f];
     gathered[f] = (gi >= 0 && gi < nb) ? scores[(size_t)row * nb + gi] : -INFINITY;
 }
@@ -656,8 +656,8 @@ dsv4_score_gather_b(float* __restrict__ gathered, const float* __restrict__ scor
 extern "C" __global__ void __launch_bounds__(256)
 dsv4_idx_remap_b(int* __restrict__ out, const int* __restrict__ stage2_idx,
                 const int* __restrict__ lookup, int s, int k, int m) {
-    const long f = blockIdx.x * (long)blockDim.x + threadIdx.x;
-    if (f >= (long)s * k) return;
+    const int64_t f = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    if (f >= (int64_t)s * k) return;
     const int j = (int)(f % k), si = stage2_idx[f];
     out[f] = (si >= 0 && si < m) ? lookup[(size_t)(f / k) * m + si] : -1;
 }
@@ -665,8 +665,8 @@ dsv4_idx_remap_b(int* __restrict__ out, const int* __restrict__ stage2_idx,
 extern "C" __global__ void __launch_bounds__(256)
 dsv4_idx_offset_place_b(int* __restrict__ dst, const int* __restrict__ src,
                         int s, int k, int m, int col_offset, int offset) {
-    const long f = blockIdx.x * (long)blockDim.x + threadIdx.x;
-    if (f >= (long)s * k) return;
+    const int64_t f = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    if (f >= (int64_t)s * k) return;
     const int j = (int)(f % k), v = src[f];
     dst[(size_t)(f / k) * m + col_offset + j] = (v >= 0) ? (v + offset) : -1;
 }
@@ -735,16 +735,16 @@ dsv4_comp_index_score_tile_b(const __nv_bfloat16* __restrict__ q,
 extern "C" __global__ void __launch_bounds__(256)
 dsv4_f32_place_b(float* __restrict__ dst, const float* __restrict__ src,
                  int s, int k, int m, int col_offset) {
-    const long f = blockIdx.x * (long)blockDim.x + threadIdx.x;
-    if (f >= (long)s * k) return;
+    const int64_t f = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    if (f >= (int64_t)s * k) return;
     dst[(size_t)(f / k) * m + col_offset + (int)(f % k)] = src[f];
 }
 
 extern "C" __global__ void __launch_bounds__(256)
 dsv4_f32_gather_place_b(float* __restrict__ dst, const float* __restrict__ scores,
                         const int* __restrict__ idx, int s, int k, int m, int col_offset, int nb) {
-    const long f = blockIdx.x * (long)blockDim.x + threadIdx.x;
-    if (f >= (long)s * k) return;
+    const int64_t f = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    if (f >= (int64_t)s * k) return;
     const int gi = idx[f];
     dst[(size_t)(f / k) * m + col_offset + (int)(f % k)] =
         (gi >= 0 && gi < nb) ? scores[(size_t)(f / k) * nb + gi] : -INFINITY;

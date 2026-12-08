@@ -201,16 +201,14 @@ extern "C" __global__ void __launch_bounds__(128) d41_mix_finish(d41_mix_finish_
     mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
     c = expf(c - mx);
     // 4-lane sums as the reference kernel's xor butterfly: (c0 + c2) + (c1 + c3)
-#define D41_ROWSUM(v) ({ float t_ = (v) + __shfl_xor_sync(0xffffffffu, (v), 2); t_ + __shfl_xor_sync(0xffffffffu, t_, 1); })
-#define D41_COLSUM(v) ({ float t_ = (v) + __shfl_xor_sync(0xffffffffu, (v), 8); t_ + __shfl_xor_sync(0xffffffffu, t_, 4); })
+    auto D41_ROWSUM = [](float v) { float t = v + __shfl_xor_sync(0xffffffffu, v, 2); return t + __shfl_xor_sync(0xffffffffu, t, 1); };
+    auto D41_COLSUM = [](float v) { float t = v + __shfl_xor_sync(0xffffffffu, v, 8); return t + __shfl_xor_sync(0xffffffffu, t, 4); };
     c = c / D41_ROWSUM(c) + a.eps_hc;
     c = c / (D41_COLSUM(c) + a.eps_hc);
     for (int it = 1; it < a.sinkhorn_iters; ++it) {
         c = c / (D41_ROWSUM(c) + a.eps_hc);
         c = c / (D41_COLSUM(c) + a.eps_hc);
     }
-#undef D41_ROWSUM
-#undef D41_COLSUM
     if (r < a.rows) {
         float* o = a.out + (long long)r * a.out_ld;
         if (li < 8) o[li] = outv;

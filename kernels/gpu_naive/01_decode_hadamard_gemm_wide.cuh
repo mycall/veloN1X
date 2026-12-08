@@ -379,7 +379,7 @@ __device__ __forceinline__ void nv_gemm_body_a1(const uint16_t* __restrict__ tre
     // are read once per launch; evicting from L2 preserves KV/activations without altering decode/MMA order).
     unsigned long long l2_ef_pol;
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(l2_ef_pol));
-    auto ldw1 = [&](const uint32_t* p) __attribute__((always_inline)) -> unsigned {
+    auto ldw1 = [&](const uint32_t* p) NV_LAMBDA_INLINE -> unsigned {
         unsigned v;
         asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
                      : "=r"(v) : "l"(p), "l"(l2_ef_pol));
@@ -1098,7 +1098,7 @@ __device__ __forceinline__ void nv_gemm_body_a1c(const uint16_t* __restrict__ tr
     }
     unsigned long long l2_ef_pol;
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(l2_ef_pol));
-    auto ldw1 = [&](const uint32_t* p) __attribute__((always_inline)) -> unsigned {
+    auto ldw1 = [&](const uint32_t* p) NV_LAMBDA_INLINE -> unsigned {
         unsigned v;
         asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
                      : "=r"(v) : "l"(p), "l"(l2_ef_pol));
@@ -1500,7 +1500,7 @@ __device__ __forceinline__ void nv_gemm_body_wide_bpb_svh(
 
     unsigned long long l2_ef_pol;
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(l2_ef_pol));
-    auto ldw1 = [&](const uint32_t* p) __attribute__((always_inline)) -> unsigned {
+    auto ldw1 = [&](const uint32_t* p) NV_LAMBDA_INLINE -> unsigned {
         unsigned v;
         asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
                      : "=r"(v) : "l"(p), "l"(l2_ef_pol));

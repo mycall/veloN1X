@@ -752,7 +752,7 @@ extern "C" __global__ void moe_router_topk_b(int* ids, float* wts, const __nv_bf
                                              int E, int K, int B) {
     int b = blockIdx.x; if (b >= B) return;
     extern __shared__ float s[];                       // [E]
-    for (int e = threadIdx.x; e < E; e += blockDim.x) s[e] = __bfloat162float(logits[e + (long)b * E]);
+    for (int e = threadIdx.x; e < E; e += blockDim.x) s[e] = __bfloat162float(logits[e + (int64_t)b * E]);
     __syncthreads();
     // WARP 0 does a parallel top-K: 32 lanes scan E/32 experts each, K rounds of warp-argmax+remove.
     // softmax is monotonic → top-K of probs == top-K of logits, and the full-softmax denominator Z
@@ -774,10 +774,10 @@ extern "C" __global__ void moe_router_topk_b(int* ids, float* wts, const __nv_bf
             __syncwarp();
         }
         if (lane == 0) {
-            float mx = __bfloat162float(logits[ids[b * K] + (long)b * E]);  // top-1 logit = global max
+            float mx = __bfloat162float(logits[ids[b * K] + (int64_t)b * E]);  // top-1 logit = global max
             float ev[16], wsum = 0.f;
             for (int j = 0; j < K; j++) {
-                float l = __bfloat162float(logits[ids[j + b * K] + (long)b * E]);
+                float l = __bfloat162float(logits[ids[j + b * K] + (int64_t)b * E]);
                 ev[j] = __expf(l - mx); wsum += ev[j];
             }
             float winv = 1.f / wsum; for (int j = 0; j < K; j++) wts[j + b * K] = ev[j] * winv;
@@ -799,7 +799,7 @@ extern "C" __global__ void moe_router_topk_sigmoid_b(int* ids, float* wts, const
     int b = blockIdx.x; if (b >= B) return;
     extern __shared__ float s[];                       // [E] selection scores
     for (int e = threadIdx.x; e < E; e += blockDim.x) {
-        float l = __bfloat162float(logits[e + (long)b * E]);
+        float l = __bfloat162float(logits[e + (int64_t)b * E]);
         s[e] = 1.f / (1.f + __expf(-l)) + bias[e];     // sigmoid + bias, for selection ONLY
     }
     __syncthreads();
@@ -826,7 +826,7 @@ extern "C" __global__ void moe_router_topk_sigmoid_b(int* ids, float* wts, const
             // in-place removals above never touch them. Same sigmoid formula => same bits as s[] had.
             float ev[16], wsum = 0.f;
             for (int j = 0; j < K; j++) {
-                float l = __bfloat162float(logits[ids[j + b * K] + (long)b * E]);
+                float l = __bfloat162float(logits[ids[j + b * K] + (int64_t)b * E]);
                 ev[j] = 1.f / (1.f + __expf(-l));
                 wsum += ev[j];
             }
@@ -851,7 +851,7 @@ extern "C" __global__ void moe_router_topk_sigmoid_f32_b(int* ids, float* wts, c
     int b = blockIdx.x; if (b >= B) return;
     extern __shared__ float s[];                       // [E] selection scores
     for (int e = threadIdx.x; e < E; e += blockDim.x) {
-        float l = logits[e + (long)b * E];
+        float l = logits[e + (int64_t)b * E];
         s[e] = 1.f / (1.f + __expf(-l)) + bias[e];     // sigmoid + bias, for selection ONLY
     }
     __syncthreads();
@@ -874,7 +874,7 @@ extern "C" __global__ void moe_router_topk_sigmoid_f32_b(int* ids, float* wts, c
         if (lane == 0) {
             float ev[16], wsum = 0.f;
             for (int j = 0; j < K; j++) {
-                float l = logits[ids[j + b * K] + (long)b * E];
+                float l = logits[ids[j + b * K] + (int64_t)b * E];
                 ev[j] = 1.f / (1.f + __expf(-l));
                 wsum += ev[j];
             }
@@ -902,13 +902,13 @@ extern "C" __global__ void moe_experts_b(__nv_bfloat16* out, const __nv_bfloat16
     float* acc = sm + 3 * I;      // [H]
     for (int i = threadIdx.x; i < H; i += blockDim.x) acc[i] = 0.f;
     __syncthreads();
-    const __nv_bfloat16* xb = x + (long)b * H;
+    const __nv_bfloat16* xb = x + (int64_t)b * H;
     for (int j = 0; j < K; j++) {
         int e = ids[j + b * K]; float w = wts[j + b * K];
-        const __nv_bfloat16* gW = gate_up + (long)e * (2 * I) * H;   // [2I, H]
-        const __nv_bfloat16* dW = down    + (long)e * H * I;         // [H, I]
+        const __nv_bfloat16* gW = gate_up + (int64_t)e * (2 * I) * H;   // [2I, H]
+        const __nv_bfloat16* dW = down    + (int64_t)e * H * I;         // [H, I]
         for (int r = threadIdx.x; r < 2 * I; r += blockDim.x) {
-            float acc0 = 0.f; const __nv_bfloat16* wr = gW + (long)r * H;
+            float acc0 = 0.f; const __nv_bfloat16* wr = gW + (int64_t)r * H;
             for (int c = 0; c < H; c++) acc0 += __bfloat162float(wr[c]) * __bfloat162float(xb[c]);
             gu[r] = acc0;
         }
@@ -918,20 +918,20 @@ extern "C" __global__ void moe_experts_b(__nv_bfloat16* out, const __nv_bfloat16
         }
         __syncthreads();
         for (int r = threadIdx.x; r < H; r += blockDim.x) {
-            float acc0 = 0.f; const __nv_bfloat16* wr = dW + (long)r * I;
+            float acc0 = 0.f; const __nv_bfloat16* wr = dW + (int64_t)r * I;
             for (int c = 0; c < I; c++) acc0 += __bfloat162float(wr[c]) * hh[c];
             acc[r] += w * acc0;
         }
         __syncthreads();
     }
-    for (int i = threadIdx.x; i < H; i += blockDim.x) out[i + (long)b * H] = __float2bfloat16(acc[i]);
+    for (int i = threadIdx.x; i < H; i += blockDim.x) out[i + (int64_t)b * H] = __float2bfloat16(acc[i]);
 }
 
 // Shared-expert combine: out[h,b] += sigmoid(gate[b]) * shared[h,b].  gate [1,B], shared/out [H,B].
 extern "C" __global__ void moe_shared_combine_b(__nv_bfloat16* out, const __nv_bfloat16* shared,
                                                 const __nv_bfloat16* gate, int H, int B) {
-    long idx = blockIdx.x * (long)blockDim.x + threadIdx.x;
-    if (idx >= (long)H * B) return;
+    int64_t idx = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    if (idx >= (int64_t)H * B) return;
     int b = idx / H;
     float g = __bfloat162float(gate[b]); float sig = 1.f / (1.f + __expf(-g));
     out[idx] = __float2bfloat16(__bfloat162float(out[idx]) + sig * __bfloat162float(shared[idx]));
@@ -955,11 +955,11 @@ extern "C" __global__ void moe_experts_fp4_b(
     const int Hb = H >> 1, Hs = H >> 4, Ib = I >> 1, Is = I >> 4;   // bytes/scales per row
     for (int i = threadIdx.x; i < H; i += blockDim.x) acc[i] = 0.f;
     __syncthreads();
-    const __nv_bfloat16* xb = x + (long)b * H;
+    const __nv_bfloat16* xb = x + (int64_t)b * H;
     for (int j = 0; j < K; j++) {
         int e = ids[j + b * K]; float w = wts[j + b * K];
         for (int r = threadIdx.x; r < 2 * I; r += blockDim.x) {     // gate_up: row e*2I + r, len H
-            long grow = (long)e * (2 * I) + r;
+            int64_t grow = (int64_t)e * (2 * I) + r;
             const uint8_t* q = gu_q + grow * Hb;
             const uint8_t* s = gu_s + grow * Hs;
             float acc0 = 0.f;
@@ -976,7 +976,7 @@ extern "C" __global__ void moe_experts_fp4_b(
         }
         __syncthreads();
         for (int r = threadIdx.x; r < H; r += blockDim.x) {          // down: row e*H + r, len I
-            long grow = (long)e * H + r;
+            int64_t grow = (int64_t)e * H + r;
             const uint8_t* q = dn_q + grow * Ib;
             const uint8_t* s = dn_s + grow * Is;
             float acc0 = 0.f;
@@ -989,6 +989,6 @@ extern "C" __global__ void moe_experts_fp4_b(
         }
         __syncthreads();
     }
-    for (int i = threadIdx.x; i < H; i += blockDim.x) out[i + (long)b * H] = __float2bfloat16(acc[i]);
+    for (int i = threadIdx.x; i < H; i += blockDim.x) out[i + (int64_t)b * H] = __float2bfloat16(acc[i]);
 }
 

@@ -756,7 +756,7 @@ extern "C" __global__ __launch_bounds__(256, 6) void gemm_moe_mma_fp4_fold_pdl(
 // in for the silu/router as the PDL predecessor so the overlap mechanism can be measured in
 // isolation). Content-irrelevant; the fold GEMM reads X AFTER griddepcontrol.wait in the pdl arm.
 extern "C" __global__ void e11_fill_x_b(unsigned int* X, int n) {
-    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n) return;
     X[idx] = (unsigned int)(idx * 2654435761u);
 }

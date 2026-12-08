@@ -37,6 +37,11 @@ extern "C" __global__ void nv_kernel_build_id(unsigned long long* out) { *out = 
 __device__ __forceinline__ float nv_h2f(__half h) { return __half2float(h); }
 __device__ __forceinline__ __half nv_f2h(float f) { return __float2half_rn(f); }
 
+#if defined(_MSC_VER)
+#define NV_LAMBDA_INLINE
+#else
+#define NV_LAMBDA_INLINE __attribute__((always_inline))
+#endif
 #include "gpu_naive/01_decode_hadamard_gemm_wide.cuh"
 #include "gpu_naive/02_layer_glue_attention.cuh"
 #include "gpu_naive/03_gpu_sampling.cuh"

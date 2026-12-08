@@ -919,7 +919,7 @@ extern "C" __global__ void nv_router_logits(float* __restrict__ logits, const __
         if (gridDim.y == 1 && M <= 16) {
             unsigned long long l2_ef_pol;
             asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(l2_ef_pol));
-            auto ldw4 = [&](const uint4* p) __attribute__((always_inline)) -> uint4 {
+            auto ldw4 = [&](const uint4* p) NV_LAMBDA_INLINE -> uint4 {
                 uint4 v;
                 asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
                              : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(l2_ef_pol));

@@ -820,11 +820,11 @@ __device__ __forceinline__ void gve_k8v8_impl(
             pkey[r] = i / NBLK; pblk[r] = i % NBLK;
             if (i < tv0 * NBLK) {
                 const unsigned char* kr = kbase + (long long)(jbegin + pkey[r]) * KV8_ROW_BYTES(HDT) + pblk[r] * 20;
-                const uint* kru = (const uint*)kr;                 // 4-B loads: blk*20 is NOT 16-B aligned
+                const uint32_t* kru = (const uint32_t*)kr;                 // 4-B loads: blk*20 is NOT 16-B aligned
                 pkc[r] = make_uint4(kru[0], kru[1], kru[2], kru[3]);
                 pks[r] = *(const unsigned short*)(kr + 16);
                 const unsigned char* vr = vbase + (long long)(jbegin + pkey[r]) * KV8_ROW_BYTES(HDT) + pblk[r] * 20;
-                const uint* vru = (const uint*)vr;
+                const uint32_t* vru = (const uint32_t*)vr;
                 pvc[r] = make_uint4(vru[0], vru[1], vru[2], vru[3]);
                 pvs[r] = *(const unsigned short*)(vr + 16);
             }
@@ -866,11 +866,11 @@ __device__ __forceinline__ void gve_k8v8_impl(
                 pkey[r] = i / NBLK; pblk[r] = i % NBLK;
                 if (i < tv1 * NBLK) {
                     const unsigned char* kr = kbase + (long long)(t1 + pkey[r]) * KV8_ROW_BYTES(HDT) + pblk[r] * 20;
-                    const uint* kru = (const uint*)kr;
+                    const uint32_t* kru = (const uint32_t*)kr;
                     pkc[r] = make_uint4(kru[0], kru[1], kru[2], kru[3]);
                     pks[r] = *(const unsigned short*)(kr + 16);
                     const unsigned char* vr = vbase + (long long)(t1 + pkey[r]) * KV8_ROW_BYTES(HDT) + pblk[r] * 20;
-                    const uint* vru = (const uint*)vr;
+                    const uint32_t* vru = (const uint32_t*)vr;
                     pvc[r] = make_uint4(vru[0], vru[1], vru[2], vru[3]);
                     pvs[r] = *(const unsigned short*)(vr + 16);
                 }

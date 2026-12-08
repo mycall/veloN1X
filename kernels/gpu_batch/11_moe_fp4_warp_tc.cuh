@@ -18,11 +18,11 @@ extern "C" __global__ void moe_gate_up_fp4_warp(
     if (wid >= B * K * (2 * I)) return;
     int r = wid % (2 * I); int t = wid / (2 * I); int slot = t % K; int b = t / K;
     int e = ids[b * K + slot];
-    long ROW = (long)e * (2 * I) + r;
+    int64_t ROW = (int64_t)e * (2 * I) + r;
     int Hb = H >> 1;
     const uint32_t* q = reinterpret_cast<const uint32_t*>(gu_q + ROW * Hb);   // 4 bytes = 8 nibbles
     const uint8_t* s = gu_s + ROW * (H >> 4);
-    const __nv_bfloat16* xb = x + (long)b * H;
+    const __nv_bfloat16* xb = x + (int64_t)b * H;
     float acc = 0.f;
     for (int u = lane; u < (Hb >> 2); u += 32) {          // coalesced 128 B/warp; 8 K-elements/lane
         uint32_t w = q[u]; int c0 = u << 3;
@@ -32,15 +32,15 @@ extern "C" __global__ void moe_gate_up_fp4_warp(
             acc += e2m1_f((w >> (4 * n)) & 0xF) * sc * __bfloat162float(xb[c0 + n]);
     }
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffff, acc, o);
-    if (lane == 0) gu_out[(long)(b * K + slot) * (2 * I) + r] = acc;
+    if (lane == 0) gu_out[(int64_t)(b * K + slot) * (2 * I) + r] = acc;
 }
 
 // silu: h[(bk), r] = silu(gu[bk, r]) * gu[bk, I+r].   idx over B*K*I.
 extern "C" __global__ void moe_silu_b(float* h_out, const float* gu, int I, int BK) {
-    long idx = blockIdx.x * (long)blockDim.x + threadIdx.x;
-    if (idx >= (long)BK * I) return;
+    int64_t idx = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    if (idx >= (int64_t)BK * I) return;
     int bk = idx / I, r = idx % I;
-    float g = gu[(long)bk * 2 * I + r], u = gu[(long)bk * 2 * I + I + r];
+    float g = gu[(int64_t)bk * 2 * I + r], u = gu[(int64_t)bk * 2 * I + I + r];
     h_out[idx] = (g / (1.f + __expf(-g))) * u;
 }
 
@@ -58,10 +58,10 @@ extern "C" __global__ void moe_down_fp4_warp(
     float lane_acc = 0.f;
     for (int slot = 0; slot < K; slot++) {
         int e = ids[b * K + slot]; float w = wts[b * K + slot];
-        long ROW = (long)e * H + r;
+        int64_t ROW = (int64_t)e * H + r;
         const uint32_t* q = reinterpret_cast<const uint32_t*>(dn_q + ROW * Ib);
         const uint8_t* s = dn_s + ROW * (I >> 4);
-        const float* hb = h + (long)(b * K + slot) * I;
+        const float* hb = h + (int64_t)(b * K + slot) * I;
         float p = 0.f;
         for (int u = lane; u < (Ib >> 2); u += 32) {
             uint32_t wv = q[u]; int c0 = u << 3;
@@ -73,7 +73,7 @@ extern "C" __global__ void moe_down_fp4_warp(
         lane_acc += w * p;
     }
     for (int o = 16; o > 0; o >>= 1) lane_acc += __shfl_down_sync(0xffffffff, lane_acc, o);
-    if (lane == 0) out[(long)b * H + r] = __float2bfloat16(lane_acc);
+    if (lane == 0) out[(int64_t)b * H + r] = __float2bfloat16(lane_acc);
 }
 
 // ===================================================================================================
@@ -142,12 +142,12 @@ extern "C" __global__ __launch_bounds__(256, 6) void gemm_moe_mma_fp4(
 // Combine the K experts' per-slot down outputs: out[b, r] = Σ_slot wts[b*K+slot] · down_s[(b*K+slot), r].
 extern "C" __global__ void moe_combine_experts_b(__nv_bfloat16* out, const __nv_bfloat16* down_s,
                                                  const float* wts, int H, int K, int B) {
-    long idx = blockIdx.x * (long)blockDim.x + threadIdx.x;
-    if (idx >= (long)B * H) return;
+    int64_t idx = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    if (idx >= (int64_t)B * H) return;
     int r = idx % H, b = idx / H;
     float acc = 0.f;
     for (int slot = 0; slot < K; slot++)
-        acc += wts[b * K + slot] * __bfloat162float(down_s[(long)(b * K + slot) * H + r]);
+        acc += wts[b * K + slot] * __bfloat162float(down_s[(int64_t)(b * K + slot) * H + r]);
     out[idx] = __float2bfloat16(acc);
 }
 
@@ -157,11 +157,11 @@ extern "C" __global__ void moe_combine_experts_b(__nv_bfloat16* out, const __nv_
 // real there).
 extern "C" __global__ void moe_silu_bf16_b(__nv_bfloat16* h_out, const __nv_bfloat16* gu, int I, int BK,
                                            const int* poff, int ne) {
-    long idx = blockIdx.x * (long)blockDim.x + threadIdx.x;
-    if (idx >= (long)BK * I) return;
+    int64_t idx = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    if (idx >= (int64_t)BK * I) return;
     int bk = idx / I, r = idx % I;
     if (poff && bk >= poff[ne]) return;
-    float g = __bfloat162float(gu[(long)bk * 2 * I + r]), u = __bfloat162float(gu[(long)bk * 2 * I + I + r]);
+    float g = __bfloat162float(gu[(int64_t)bk * 2 * I + r]), u = __bfloat162float(gu[(int64_t)bk * 2 * I + I + r]);
     h_out[idx] = __float2bfloat16((g / (1.f + __expf(-g))) * u);
 }
 
@@ -216,7 +216,7 @@ extern "C" __global__ void moe_tilemap_b(int* tile_e, const int* poff, int ne) {
 extern "C" __global__ void moe_gather_x_b(__nv_bfloat16* x_perm, const __nv_bfloat16* x,
                                           const int* perm_tok, int H, int Ppad,
                                           const int* poff, int ne) {
-    long idx = blockIdx.x * (long)blockDim.x + threadIdx.x; if (idx >= (long)Ppad * H) return;
+    int64_t idx = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; if (idx >= (int64_t)Ppad * H) return;
     int pos = idx / H, c = idx % H;
     // BS(b) group-bound exit (EXPERT_BATCH_SCALING §5b): rows past the real padded total are never
     // consumed — the grouped GEMM / quant / silu early-exit on the SAME poff[ne] device bound — so
@@ -224,7 +224,7 @@ extern "C" __global__ void moe_gather_x_b(__nv_bfloat16* x_perm, const __nv_bflo
     // passes ne+1 (its GEMMs bound on poff[ne+1] — the routed+shared total).
     if (poff && pos >= poff[ne]) return;
     int t = perm_tok[pos];
-    x_perm[idx] = (t >= 0) ? x[(long)t * H + c] : __float2bfloat16(0.f);
+    x_perm[idx] = (t >= 0) ? x[(int64_t)t * H + c] : __float2bfloat16(0.f);
 }
 // Grouped MMA: same tuned loop as gemm_mma_fp4_b, but the weight tile is expert tile_e[nt] and the 8
 // columns are this n-tile's 8 permuted tokens. C[bslot-block, M] = C_perm. N=16 (padding tokens masked
@@ -548,13 +548,13 @@ extern "C" __global__ __launch_bounds__(256, 4) void gemm_moe_grouped_mma_fp4_u4
 extern "C" __global__ void moe_combine_grouped_b(__nv_bfloat16* out, const __nv_bfloat16* down_perm,
                                                  const float* perm_wt, const int* inv_pos,
                                                  int H, int k, int B) {
-    long idx = blockIdx.x * (long)blockDim.x + threadIdx.x; if (idx >= (long)B * H) return;
+    int64_t idx = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; if (idx >= (int64_t)B * H) return;
     int r = idx % H, b = idx / H;
     float acc = 0.f;
     for (int slot = 0; slot < k; slot++) {
         int pos = inv_pos[b * k + slot];
         if (pos < 0) continue;
-        acc += perm_wt[pos] * __bfloat162float(down_perm[(long)pos * H + r]);
+        acc += perm_wt[pos] * __bfloat162float(down_perm[(int64_t)pos * H + r]);
     }
     out[idx] = __float2bfloat16(acc);
 }
@@ -929,8 +929,8 @@ extern "C" __global__ void moe_shared_scatter_b(int* perm_tok, float* perm_wt, c
 extern "C" __global__ void moe_silu_fold_b(__nv_bfloat16* h_out, const __nv_bfloat16* gu,
                                            int I, int BK, const int* poff, int ne,
                                            const long long* sdesc) {
-    long idx = blockIdx.x * (long)blockDim.x + threadIdx.x;
-    if (idx >= (long)BK * I) return;
+    int64_t idx = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    if (idx >= (int64_t)BK * I) return;
     int bk = idx / I, r = idx % I;
     // E13 fold-race fix: the GU GEMMs write only rows [0, poff[ne+1]) (device early-exit on the
     // fold bound) while the host grid bound BK (ppad_cap/ppad_max) exceeds it — the tail rows
@@ -956,7 +956,7 @@ extern "C" __global__ void moe_silu_fold_b(__nv_bfloat16* h_out, const __nv_bflo
     else      shared = (bk % (ne + 1) == ne);
     int rp = r - sk_off;
     if (!shared || (rp >= 0 && rp < sl)) {
-        float g = b2f(gu[(long)bk * 2 * I + r]), u = b2f(gu[(long)bk * 2 * I + I + r]);
+        float g = b2f(gu[(int64_t)bk * 2 * I + r]), u = b2f(gu[(int64_t)bk * 2 * I + I + r]);
         h_out[idx] = f2b(silu_f(g) * u);
     }
 }
@@ -971,15 +971,15 @@ extern "C" __global__ void moe_silu_fold_b(__nv_bfloat16* h_out, const __nv_bflo
 extern "C" __global__ void moe_combine_experts_fold_b(__nv_bfloat16* out, const __nv_bfloat16* down_s,
                                                       const float* wts, const __nv_bfloat16* sgate,
                                                       int H, int k, int B, int fold_shared, int gated) {
-    long idx = blockIdx.x * (long)blockDim.x + threadIdx.x;
-    if (idx >= (long)B * H) return;
+    int64_t idx = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    if (idx >= (int64_t)B * H) return;
     int r = idx % H, b = idx / H;
     float acc = 0.f;
     for (int slot = 0; slot < k; slot++)
-        acc += wts[b * k + slot] * b2f(down_s[(long)(b * (k + 1) + slot) * H + r]);
+        acc += wts[b * k + slot] * b2f(down_s[(int64_t)(b * (k + 1) + slot) * H + r]);
     if (fold_shared) {
         float w = gated ? (1.f / (1.f + __expf(-b2f(sgate[b])))) : 1.f;
-        acc += w * b2f(down_s[(long)(b * (k + 1) + k) * H + r]);
+        acc += w * b2f(down_s[(int64_t)(b * (k + 1) + k) * H + r]);
     }
     out[idx] = f2b(acc);
 }
@@ -994,17 +994,17 @@ extern "C" __global__ void moe_combine_grouped_fold_b(__nv_bfloat16* out, const 
                                                       const float* perm_wt, const int* inv_pos,
                                                       const int* poff, int H, int k, int B, int ne,
                                                       int fold_shared) {
-    long idx = blockIdx.x * (long)blockDim.x + threadIdx.x; if (idx >= (long)B * H) return;
+    int64_t idx = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; if (idx >= (int64_t)B * H) return;
     int r = idx % H, b = idx / H;
     float acc = 0.f;
     for (int slot = 0; slot < k; slot++) {
         int pos = inv_pos[b * k + slot];
         if (pos < 0) continue;
-        acc += perm_wt[pos] * b2f(down_perm[(long)pos * H + r]);
+        acc += perm_wt[pos] * b2f(down_perm[(int64_t)pos * H + r]);
     }
     if (fold_shared) {
         int pos = poff[ne] + b;
-        acc += perm_wt[pos] * b2f(down_perm[(long)pos * H + r]);
+        acc += perm_wt[pos] * b2f(down_perm[(int64_t)pos * H + r]);
     }
     out[idx] = f2b(acc);
 }
@@ -1018,10 +1018,10 @@ extern "C" __global__ void moe_shared_slot_combine_b(__nv_bfloat16* out, const _
                                                      const int* poff, const __nv_bfloat16* sgate,
                                                      int H, int stride, int slot, int B, int ne,
                                                      int mode, int gated) {
-    long idx = blockIdx.x * (long)blockDim.x + threadIdx.x; if (idx >= (long)B * H) return;
+    int64_t idx = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; if (idx >= (int64_t)B * H) return;
     int r = idx % H, b = idx / H;
     int row = mode ? (poff[ne] + b) : (b * stride + slot);
     float w = gated ? (1.f / (1.f + __expf(-b2f(sgate[b])))) : 1.f;
-    out[idx] = f2b(b2f(out[idx]) + w * b2f(down[(long)row * H + r]));
+    out[idx] = f2b(b2f(out[idx]) + w * b2f(down[(int64_t)row * H + r]));
 }
 
