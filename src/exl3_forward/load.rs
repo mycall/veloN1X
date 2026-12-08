@@ -39,6 +39,15 @@ impl FwdModel {
     /// attached (payload set, proxy thread spawned) before the model is returned. Everything else
     /// (hc mixers, router, shared expert, attention/GDN, lm_head, PLE, the MTP head) is REPLICATED.
     pub fn load_tp(pack_dir: &str, width: usize, max_pos: usize, tp: Option<xtp::TpAttach>) -> Result<Arc<FwdModel>> {
+        Self::load_tp_with_mtp(pack_dir, width, max_pos, tp, true)
+    }
+
+    pub(crate) fn load_tp_with_mtp(pack_dir: &str, width: usize, max_pos: usize, tp: Option<xtp::TpAttach>, load_mtp: bool) -> Result<Arc<FwdModel>> {
+        let mut phase_start = std::time::Instant::now();
+        let mut finish_phase = |name: &str| {
+            crate::dprintln!("[boot] loader {name} {:.3}s", phase_start.elapsed().as_secs_f64());
+            phase_start = std::time::Instant::now();
+        };
         // Public PR #21: every later packing of max_pos (the QSA geometry word, rdim_mp) relies on this.
         check_max_pos_packable(max_pos)?;
         // TUNE §4.6: the table is frozen before any knob is read (Load-scope knobs are read below);
@@ -98,6 +107,7 @@ impl FwdModel {
         // The PLE n-gram context's EOS (history fill at a slot start + the reset token): the trellis packs keep
         // the trunk's historical 248046; an FP4-Local pack follows the reference (config.eos_token_id).
         let ple_eos: i32 = if fxp.is_some() { cfg.eos_token_id as i32 } else { 248046 };
+        finish_phase("pack metadata");
         let dev = CudaDevice::new(0).context("CudaDevice::new(0)")?;
         crate::exl3_bench::load_module_pub(&dev)?;
         if fxp.is_some() { fp4l_fwd::load_module(&dev)?; } // FP4L: gpu_fp4l + its KERNEL_BUILD_ID handshake
@@ -282,7 +292,8 @@ impl FwdModel {
         // FP4L --fp4l-mtp-sidecar auto (default, draft-only): the mtp-*.safetensors the pack directory ships (the head ships it to
         // every node, so every rank loads the same file) — its dense linears replace the pack's own mtp.* linears (get_quad /
         // get_quad_sl below); off = the pack's own head. No external-path form (owner 2026-11-01: the pack decides).
-        let fx_side: Option<fp4l_fwd::MtpSidecar> = match (fxp.as_deref(), fp4l_fwd::mtp_sidecar_path(pack_dir)) {
+        let sidecar = if load_mtp { fp4l_fwd::mtp_sidecar_path(pack_dir) } else { None };
+        let fx_side: Option<fp4l_fwd::MtpSidecar> = match (fxp.as_deref(), sidecar) {
             (Some(_), Some(p)) => {
                 let sc = fp4l_fwd::mtp_sidecar_open(&p).with_context(|| format!(
                     "FP4-Local MTP sidecar {p} (the pack directory's mtp-*.safetensors)"))?;
@@ -290,6 +301,10 @@ impl FwdModel {
                                   (the routed experts, norms, mixers and router stay the pack's; draft-only; --fp4l-mtp-sidecar off = \
                                   the pack's own)", sc.hdr.len());
                 Some(sc)
+            }
+            (Some(_), None) if !load_mtp => {
+                crate::rprintln!("[fp4l] skipping the draft head (--mtp off)");
+                None
             }
             (Some(_), None) => {
                 let why = if crate::fp4l::mtp_sidecar_in_dir(std::path::Path::new(pack_dir)).is_some() {
@@ -448,6 +463,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
             dev.htod_sync_copy(&decoded)?
         };
 
+        finish_phase("CUDA modules and loader setup");
         let mut layers = Vec::new();
         // S-A3-i: per-full-attn-layer raw-key planes, in layer order (attn layers only).
         let mut qsa_keys_vec: Vec<CudaSlice<u16>> = Vec::new();
@@ -1138,6 +1154,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
             }
         };
 
+        finish_phase("trunk layers");
         let mut lm_head = get_quad("lm_head")?;
         lm_head.lmh = true; // W3/LMH
         if lm_head.fx.is_none() { lmh_prewarm(lm_head.bits as usize, lm_head.k as usize); } // FP4L: f16 head, no trellis entry
@@ -1147,7 +1164,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
         // EXL27B: Qwen3.5-class packs carry the standard head — ONE `mtp.fc` over
         // cat[norm_e(embed), norm_h(hidden)] (K = 2h) — instead of FN's fc_hidden + fc_embedding.
         let mtp_fc_cat = !has_lin("mtp.fc_hidden") && has_lin("mtp.fc");
-        let mut mtp = if has_lin("mtp.fc_hidden") || mtp_fc_cat {
+        let mut mtp = if load_mtp && (has_lin("mtp.fc_hidden") || mtp_fc_cat) {
             let t0h = std::time::Instant::now();
             let hcn = cfg.hc_count.max(1);
             let hp = "mtp.layers.0";
@@ -1325,6 +1342,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
         );
 
         // ---- PLE (S-A3-d Phase 0b): optional — present in packs with n-gram injection.
+        finish_phase("output and draft heads");
         let ple = {
             const PLE_KEY: &str = "model.language_model.layers.1.ple";
             match plain.get(&format!("{PLE_KEY}.key_proj.weight")) {
@@ -2175,6 +2193,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
             );
         }
         model.vmm_boot()?; // KVPOOL
+        finish_phase("PLE and final device setup");
         Ok(model)
     }
 

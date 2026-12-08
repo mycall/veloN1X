@@ -283,7 +283,10 @@ pub(super) fn build_serve(args: &[String], model_dir: &str, tp: Option<crate::ex
     if crate::boot_report::debug() {
         crate::dprintln!("[exl3-serve] {who}: loading EXL3 pack {model_dir} (width {width}, max_pos {max_pos}, kv-cache {kv_name})");
     }
-    let mut model = FwdModel::load_tp(model_dir, width, max_pos, tp)?;
+    // Native Windows serving currently admits only single-device FP4-Local.
+    let skip_mtp = cfg!(windows) && tp.is_none() && arg(args, "--mtp") == Some("off")
+        && df2_draft_dir.is_none();
+    let mut model = FwdModel::load_tp_with_mtp(model_dir, width, max_pos, tp, !skip_mtp)?;
     st_weights.ok();
     // ---- ISSUES[94]: the DFlash2 (DF2) boot gate + round load. Exactly ONE line per boot —
     // ENGAGED or FALLBACK with the reason — and a load failure is a FALLBACK, never a dead

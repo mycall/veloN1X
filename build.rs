@@ -28,6 +28,7 @@ fn main() {
         let root = std::env::var("CUDA_PATH").expect("Windows ARM64 requires CUDA_PATH");
         println!("cargo:rustc-link-search=native={root}/lib/arm64");
         println!("cargo:rerun-if-changed=native/n1x_budget.cpp");
+        println!("cargo:rerun-if-changed=native/n1x_budget.h");
         cc::Build::new().cpp(true).file("native/n1x_budget.cpp")
             .include(format!("{root}/include")).compile("n1x_budget");
         println!("cargo:rustc-link-lib=dxgi");
@@ -400,7 +401,7 @@ fn main() {
             }
         }
     }
-    if windows_arm64 { src_files.push("native/n1x_budget.cpp".into()); }
+    if windows_arm64 { src_files.extend(["native/n1x_budget.cpp".into(), "native/n1x_budget.h".into()]); }
     for f in ["native/net_shim.c", "Cargo.lock", "Cargo.toml", "build.rs"] {
         src_files.push(f.to_string());
     }
