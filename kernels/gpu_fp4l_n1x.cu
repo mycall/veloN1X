@@ -1,4 +1,5 @@
 #include "gpu_fp4l.cu"
+#include <type_traits>
 
 // One 48-column tile per GDN projection. The existing GEMM writes FP32 slabs.
 // The last CTA sums the 24 live column pairs per row in increasing slab order.
@@ -221,102 +222,113 @@ xf_nv4_gu_silu_tc(const uint8_t* __restrict__ W, const uint8_t* __restrict__ S, 
     const size_t up_stride = (size_t)projection_tiles * kb * 1024;
     for (int start = first; start < end; start += 64) {
         const int rows = min(64, end - start), base = offsets[expert] + start;
-        auto stage = [&](int st, int b) {
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int row = (tid >> 4) + 16 * j, ch = tid & 15;
-                const int src = rowmap[base + min(row, rows - 1)];
-                xf_cp16(&activations[st][row * 256 + ((ch ^ (row & 7)) << 4)],
-                        X + (size_t)src * K + b * 128 + ch * 8);
-            }
-            xf_cp16(&codes[st][tid * 16], gate_codes + b * 1024);
-            xf_cp16(&codes[st][4096 + tid * 16], gate_codes + up_stride + b * 1024);
-        };
-        float acc[4][2][4] = {};
-        stage(0, 0);
-        xf_cp_commit();
-        uint32_t sc = __ldg(reinterpret_cast<const uint32_t*>(scales));
-        for (int b = 0; b < kb; ++b) {
-            const int st = b & 1;
-            if (b + 1 < kb) stage(st ^ 1, b + 1);
-            xf_cp_commit();
-            const uint32_t next_sc = b + 1 < kb
-                ? __ldg(reinterpret_cast<const uint32_t*>(scales + (size_t)(b + 1) * 128)) : sc;
-            xf_cp_wait<1>();
-            __syncthreads();
-            const uint4 w0 = *reinterpret_cast<const uint4*>(&codes[st][warp * 1024 + lane * 16]);
-            const uint4 w1 = *reinterpret_cast<const uint4*>(&codes[st][warp * 1024 + 512 + lane * 16]);
-            #pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                uint32_t w_lo[8], w_hi[8];
-                xf_e2m1x8<true>(half ? w0.z : w0.x, w_lo);
-                xf_e2m1x8<true>(half ? w0.w : w0.y, w_lo + 4);
-                xf_e2m1x8<true>(half ? w1.z : w1.x, w_hi);
-                xf_e2m1x8<true>(half ? w1.w : w1.y, w_hi + 4);
-                const uint32_t s_lo = xf_e4m3_bcast((sc >> (8 * half)) & 255);
-                const uint32_t s_hi = xf_e4m3_bcast((sc >> (16 + 8 * half)) & 255);
+        // Every warp in the CTA processes the same expert tile. Choose the number
+        // of live 16-row MMA groups once, outside the 128-K copy/compute loop.
+        auto project = [&](auto group_count) {
+            constexpr int groups = decltype(group_count)::value;
+            auto stage = [&](int st, int b) {
                 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    w_lo[j] = xf_hmul2(w_lo[j], s_lo);
-                    w_hi[j] = xf_hmul2(w_hi[j], s_hi);
+                for (int j = 0; j < groups; ++j) {
+                    const int row = (tid >> 4) + 16 * j, ch = tid & 15;
+                    const int src = rowmap[base + min(row, rows - 1)];
+                    xf_cp16(&activations[st][row * 256 + ((ch ^ (row & 7)) << 4)],
+                            X + (size_t)src * K + b * 128 + ch * 8);
                 }
-                const int col = half * 8 + 2 * tig;
+                xf_cp16(&codes[st][tid * 16], gate_codes + b * 1024);
+                xf_cp16(&codes[st][4096 + tid * 16], gate_codes + up_stride + b * 1024);
+            };
+            float acc[groups][2][4] = {};
+            stage(0, 0);
+            xf_cp_commit();
+            uint32_t sc = __ldg(reinterpret_cast<const uint32_t*>(scales));
+            for (int b = 0; b < kb; ++b) {
+                const int st = b & 1;
+                if (b + 1 < kb) stage(st ^ 1, b + 1);
+                xf_cp_commit();
+                const uint32_t next_sc = b + 1 < kb
+                    ? __ldg(reinterpret_cast<const uint32_t*>(scales + (size_t)(b + 1) * 128)) : sc;
+                xf_cp_wait<1>();
+                __syncthreads();
+                const uint4 w0 = *reinterpret_cast<const uint4*>(&codes[st][warp * 1024 + lane * 16]);
+                const uint4 w1 = *reinterpret_cast<const uint4*>(&codes[st][warp * 1024 + 512 + lane * 16]);
                 #pragma unroll
-                for (int mt = 0; mt < 4; ++mt) {
-                    const int ra = mt * 16 + gid, rb = ra + 8;
-                    const uint4 a0 = *reinterpret_cast<const uint4*>(&activations[st][ra * 256 + ((col ^ (ra & 7)) << 4)]);
-                    const uint4 a1 = *reinterpret_cast<const uint4*>(&activations[st][ra * 256 + (((col + 1) ^ (ra & 7)) << 4)]);
-                    const uint4 b0 = *reinterpret_cast<const uint4*>(&activations[st][rb * 256 + ((col ^ (rb & 7)) << 4)]);
-                    const uint4 b1 = *reinterpret_cast<const uint4*>(&activations[st][rb * 256 + (((col + 1) ^ (rb & 7)) << 4)]);
+                for (int half = 0; half < 2; ++half) {
+                    uint32_t w_lo[8], w_hi[8];
+                    xf_e2m1x8<true>(half ? w0.z : w0.x, w_lo);
+                    xf_e2m1x8<true>(half ? w0.w : w0.y, w_lo + 4);
+                    xf_e2m1x8<true>(half ? w1.z : w1.x, w_hi);
+                    xf_e2m1x8<true>(half ? w1.w : w1.y, w_hi + 4);
+                    const uint32_t s_lo = xf_e4m3_bcast((sc >> (8 * half)) & 255);
+                    const uint32_t s_hi = xf_e4m3_bcast((sc >> (16 + 8 * half)) & 255);
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        w_lo[j] = xf_hmul2(w_lo[j], s_lo);
+                        w_hi[j] = xf_hmul2(w_hi[j], s_hi);
+                    }
+                    const int col = half * 8 + 2 * tig;
+                    #pragma unroll
+                    for (int mt = 0; mt < groups; ++mt) {
+                        const int ra = mt * 16 + gid, rb = ra + 8;
+                        const uint4 a0 = *reinterpret_cast<const uint4*>(&activations[st][ra * 256 + ((col ^ (ra & 7)) << 4)]);
+                        const uint4 a1 = *reinterpret_cast<const uint4*>(&activations[st][ra * 256 + (((col + 1) ^ (ra & 7)) << 4)]);
+                        const uint4 b0 = *reinterpret_cast<const uint4*>(&activations[st][rb * 256 + ((col ^ (rb & 7)) << 4)]);
+                        const uint4 b1 = *reinterpret_cast<const uint4*>(&activations[st][rb * 256 + (((col + 1) ^ (rb & 7)) << 4)]);
+                        #pragma unroll
+                        for (int h = 0; h < 2; ++h) {
+                            const uint32_t* w = h == 0 ? w_lo : w_hi;
+                            xf_mma(acc[mt][h], a0.x, b0.x, a0.y, b0.y, w[0], w[1]);
+                            xf_mma(acc[mt][h], a0.z, b0.z, a0.w, b0.w, w[2], w[3]);
+                            xf_mma(acc[mt][h], a1.x, b1.x, a1.y, b1.y, w[4], w[5]);
+                            xf_mma(acc[mt][h], a1.z, b1.z, a1.w, b1.w, w[6], w[7]);
+                        }
+                    }
+                }
+                sc = next_sc;
+                __syncthreads();
+            }
+            // 16 half2 fragments per lane x 128 lanes = 8192 bytes. In this
+            // lane-major exchange every warp writes/reads contiguous 32-bit words.
+            __half2* up = reinterpret_cast<__half2*>(codes[0]) + (tid & 127);
+            if (warp >= 4) {
+                #pragma unroll
+                for (int mt = 0; mt < groups; ++mt) {
                     #pragma unroll
                     for (int h = 0; h < 2; ++h) {
-                        const uint32_t* w = h == 0 ? w_lo : w_hi;
-                        xf_mma(acc[mt][h], a0.x, b0.x, a0.y, b0.y, w[0], w[1]);
-                        xf_mma(acc[mt][h], a0.z, b0.z, a0.w, b0.w, w[2], w[3]);
-                        xf_mma(acc[mt][h], a1.x, b1.x, a1.y, b1.y, w[4], w[5]);
-                        xf_mma(acc[mt][h], a1.z, b1.z, a1.w, b1.w, w[6], w[7]);
+                        #pragma unroll
+                        for (int t = 0; t < 2; ++t) {
+                            up[((mt * 2 + h) * 2 + t) * 128] =
+                                __floats2half2_rn(acc[mt][h][t * 2] * global_scale, acc[mt][h][t * 2 + 1] * global_scale);
+                        }
                     }
                 }
             }
-            sc = next_sc;
             __syncthreads();
-        }
-        // 16 half2 fragments per lane x 128 lanes = 8192 bytes. In this
-        // lane-major exchange every warp writes/reads contiguous 32-bit words.
-        __half2* up = reinterpret_cast<__half2*>(codes[0]) + (tid & 127);
-        if (warp >= 4) {
-            #pragma unroll
-            for (int mt = 0; mt < 4; ++mt) {
+            if (warp < 4) {
                 #pragma unroll
-                for (int h = 0; h < 2; ++h) {
+                for (int mt = 0; mt < groups; ++mt) {
                     #pragma unroll
                     for (int t = 0; t < 2; ++t) {
-                        up[((mt * 2 + h) * 2 + t) * 128] =
-                            __floats2half2_rn(acc[mt][h][t * 2] * global_scale, acc[mt][h][t * 2 + 1] * global_scale);
+                        const int row = mt * 16 + gid + 8 * t;
+                        if (row >= rows) continue;
+                        #pragma unroll
+                        for (int h = 0; h < 2; ++h) {
+                            const float2 g = __half22float2(__floats2half2_rn(acc[mt][h][t * 2] * global_scale,
+                                                                             acc[mt][h][t * 2 + 1] * global_scale));
+                            const float2 u = __half22float2(up[((mt * 2 + h) * 2 + t) * 128]);
+                            const float gx = (g.x / (1.f + __expf(-g.x))) * u.x;
+                            const float gy = (g.y / (1.f + __expf(-g.y))) * u.y;
+                            const int col = blockIdx.x * 64 + warp * 16 + h * 8 + 2 * tig;
+                            *reinterpret_cast<__half2*>(din + (size_t)(base + row) * mi + col) = __floats2half2_rn(gx, gy);
+                        }
                     }
                 }
             }
-        }
-        __syncthreads();
-        if (warp < 4) {
-            #pragma unroll
-            for (int mt = 0; mt < 4; ++mt) {
-                #pragma unroll
-                for (int t = 0; t < 2; ++t) {
-                    const int row = mt * 16 + gid + 8 * t;
-                    if (row >= rows) continue;
-                    #pragma unroll
-                    for (int h = 0; h < 2; ++h) {
-                        const float2 g = __half22float2(__floats2half2_rn(acc[mt][h][t * 2] * global_scale,
-                                                                         acc[mt][h][t * 2 + 1] * global_scale));
-                        const float2 u = __half22float2(up[((mt * 2 + h) * 2 + t) * 128]);
-                        const float gx = (g.x / (1.f + __expf(-g.x))) * u.x;
-                        const float gy = (g.y / (1.f + __expf(-g.y))) * u.y;
-                        const int col = blockIdx.x * 64 + warp * 16 + h * 8 + 2 * tig;
-                        *reinterpret_cast<__half2*>(din + (size_t)(base + row) * mi + col) = __floats2half2_rn(gx, gy);
-                    }
-                }
-            }
+        };
+        switch ((rows + 15) / 16) {
+            case 1: project(std::integral_constant<int, 1>{}); break;
+            case 2: project(std::integral_constant<int, 2>{}); break;
+            case 3: project(std::integral_constant<int, 3>{}); break;
+            default: project(std::integral_constant<int, 4>{}); break;
         }
         // An MT=8 list entry may still have a second group of 64 rows.
         if (start + 64 < end) __syncthreads();

@@ -652,9 +652,10 @@ pub fn probe_gpu(dir: &str) -> Result<()> {
         let bytes = (picks.len() * 2 * mi * (h / 2 + h / 16)) as f64;
         println!("FP4L_GPU_TIME xf_nv4_moe gate|up m=1 x 10 experts: {us:.1} us = {:.0} GB/s", bytes / us / 1e3);
 
-        // ---- prefill tiles: 3 experts with 5, 37, 130 compact rows; every MT
-        let counts = [5usize, 37, 130];
-        let pe: [usize; 3] = [3, 400, 511];
+        // Exercise each live 16-row group count, its upper boundary, and tiles
+        // that cross 64 and 128 rows. Offsets are intentionally unaligned.
+        let counts = [5usize, 16, 17, 32, 33, 48, 49, 64, 65, 130];
+        let pe = [3usize, 7, 42, 77, 100, 188, 255, 300, 400, 511];
         let rows: usize = counts.iter().sum();
         let row_tok: Vec<i32> = (0..rows).map(|i| ((i * 7) % 16) as i32).collect();
         let xs = lcg_f16(&mut seed, 16 * h, 1.0);
