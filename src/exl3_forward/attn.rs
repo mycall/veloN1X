@@ -175,7 +175,7 @@ impl FwdModel {
         let ncnv = (m * qk_dim) as i64;
         xqlaunch!(l, "xq_qsa_h2b", ((((ncnv + 255) / 256).max(1)) as u32, 1, 1), (256, 1, 1), 0,
                   (&mut sc.qsa_qkb, &sc.qsa_qk, ncnv))?;
-        gblaunch!(l, "qsa_key_write_b", ((m * hdx) as u32, 1, 1), (256, 1, 1), 0,
+        gblaunch!(l, "qsa_key_write_b", ((m * hdx).div_ceil(256) as u32, 1, 1), (256, 1, 1), 0,
                   (keys_p, &sc.qsa_qkb, &sc.pos, &sc.slot_ids, self.max_pos as i32, 0i32,
                    qk_dim as i32, (heads * hdx) as i32, hdx as i32, m as i32))?;
         if let (Some(pool_p), Some(params)) = (self.qsa_pool_p(att_i), ix.params.as_ref()) {
@@ -208,7 +208,7 @@ impl FwdModel {
         let ncnv = (c * qk_dim) as i64;
         xqlaunch!(l, "xq_qsa_h2b", ((((ncnv + 255) / 256).max(1)) as u32, 1, 1), (256, 1, 1), 0,
                   (&mut psc.qsa_qkb, &psc.qsa_qk, ncnv))?;
-        gblaunch!(l, "qsa_key_write_b", ((c * hdx) as u32, 1, 1), (256, 1, 1), 0,
+        gblaunch!(l, "qsa_key_write_b", ((c * hdx).div_ceil(256) as u32, 1, 1), (256, 1, 1), 0,
                   (keys_p, &psc.qsa_qkb, &psc.pos_rows, &psc.slot_rows, self.max_pos as i32, 0i32,
                    qk_dim as i32, (heads * hdx) as i32, hdx as i32, c as i32))?;
         self.qsa_pool_range(l, a, att_i, keys_p, slot, pos0, c)?;
@@ -270,7 +270,7 @@ impl FwdModel {
                    cfg.rotary_dim as i32, m as i32, cfg.rms_eps))?;
         // raw-key append + block scoring (pooled keys recomputed from raws — the
         // HF-validated bf16 kernels, launched here against the exl3 slot/pos tables)
-        gblaunch!(l, "qsa_key_write_b", ((m * hdx) as u32, 1, 1), (256, 1, 1), 0,
+        gblaunch!(l, "qsa_key_write_b", ((m * hdx).div_ceil(256) as u32, 1, 1), (256, 1, 1), 0,
                   (keys_p, &sc.qsa_qkb, &sc.pos, &sc.slot_ids, self.max_pos as i32, 0i32,
                    qk_dim as i32, (heads * hdx) as i32, hdx as i32, m as i32))?;
         let geom: u64 = crate::gpu::pack_qsa_geom(self.max_pos, qk_dim, nblk_stride);

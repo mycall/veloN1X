@@ -39,7 +39,7 @@ impl FwdModel {
                   (&mut psc.qsa_qkb, &ix.qn, &psc.cos, heads as i32, hdx as i32,
                    cfg.rotary_dim as i32, c as i32, cfg.rms_eps))?;
         // 2. raw-key append (all c rows), pooled block keys, tiled scoring
-        gblaunch!(l, "qsa_key_write_b", ((c * hdx) as u32, 1, 1), (256, 1, 1), 0,
+        gblaunch!(l, "qsa_key_write_b", ((c * hdx).div_ceil(256) as u32, 1, 1), (256, 1, 1), 0,
                   (keys_p, &psc.qsa_qkb, &psc.pos_rows, &psc.slot_rows, self.max_pos as i32, 0i32,
                    qk_dim as i32, (heads * hdx) as i32, hdx as i32, c as i32))?;
         Ok(())
@@ -681,7 +681,7 @@ impl FwdModel {
         let ncnv = (c * qk_dim) as i64;
         xqlaunch!(l, "xq_qsa_h2b", ((((ncnv + 255) / 256).max(1)) as u32, 1, 1), (256, 1, 1), 0,
                   (&mut psc.qsa_qkb, &psc.qsa_qk, ncnv))?;
-        gblaunch!(l, "qsa_key_write_b", ((c * hdx) as u32, 1, 1), (256, 1, 1), 0,
+        gblaunch!(l, "qsa_key_write_b", ((c * hdx).div_ceil(256) as u32, 1, 1), (256, 1, 1), 0,
                   (keys_p, &psc.qsa_qkb, &psc.pos_rows, &psc.slot_rows, self.max_pos as i32, 0i32,
                    qk_dim as i32, (heads * hdx) as i32, hdx as i32, c as i32))?;
         for sg in segs { self.qsa_pool_range(l, a, att_i, keys_p, sg.slot, sg.pos0, sg.n)?; }

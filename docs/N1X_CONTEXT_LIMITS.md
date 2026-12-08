@@ -144,6 +144,21 @@ The tokenizer IDs show why prompt content matters for the CPU change. The benchm
 
 With the fusion setting omitted, DotH (cubin, MTP enabled) and Base (PTX, MTP disabled) each answered all eight thinking-enabled cases correctly and reproduced all 998 archived generated token IDs. DotH also reproduced all 512 IDs from the four code, prose, long-prompt and multi-turn fixtures. DotH recorded 73 packed rounds, and both packs recorded six interleaved decode steps. An explicit-off DotH server confirmed the CLI override, used the unfused path and reproduced the archived 128-token long-prompt answer. The independent live SSD embedding check found zero mismatches in 9,704,960 FP16 words over seven prefill gathers including startup. The tested native executable has kernel ID `6f75baca3b0f8eca` and SHA-256 `ec15619ef9acb9f0cded90744b06a2f89bd3bbf0ad890fdffc083e8978811357`. [Token checks](../scripts/test_n1x_expert_quality.ps1) · [Native release runner](../scripts/test_n1x.ps1)
 
+### Sparse-attention key-write launch
+
+The Qwen3.8 sparse-attention indexer writes 128 key elements per row. Its CUDA kernel assigns one element to each thread. Six EXL3 call sites previously launched one 256-thread block per element. Rounding up the element count by the block width reduces a 1,024-row key append from 131,072 blocks to 512, and a single-row append from 128 blocks to one. The release executable has SHA-256 `eaae9088e1837f53ef8b224bbaa23097a99252d2751bd6f37b717b98db58720f`. [Key writer](../kernels/gpu_batch/14_qsa_indexer.cuh) · [Launch geometry](../src/exl3_forward/attn.rs)
+
+On the 48-SM N1X, both grids matched an independent CPU reference on all 273,288 destination words per grid. The five cases covered contiguous prefill positions, mixed slots, positions below zero and beyond the slot, an uneven block tail and untouched guards.
+
+The DotH smoke used a 96 GiB carveout, one active client, the Concurrent profile, cubin, default expert fusion and two uncached PP2048/TG128 requests per build. Each request recalled the key and reproduced the previous release's answer. The previous server ran first. Wall time differed by less than 0.5% between builds on each corresponding request. This sample shows no clear throughput gain from removing the idle blocks. [Workload](../scripts/bench_n1x.ps1)
+
+| Build | Prefill tok/s, first / second | Decode tok/s, first / second | Wall seconds, first / second |
+|---|---:|---:|---:|
+| Previous default | 1,471.85 / 1,568.42 | 32.07 / 49.06 | 5.389 / 3.919 |
+| Corrected key append | 1,461.69 / 1,572.37 | 31.92 / 48.71 | 5.415 / 3.934 |
+
+Base with PTX and DotH with cubin each answered all eight reasoning cases correctly and matched all 998 archived generated token IDs, including the 3,451-token prompt that crosses the sparse-attention threshold. DotH exercised 72 packed verification rounds. Both packs recorded six interleaved decode steps. [Quality and token checks](../scripts/test_n1x_expert_quality.ps1)
+
 ### Previous native release trials
 
 The local test adapter was the 48-SM `10DE:2E03` RTX Spark N1X running Windows build 28000 and NVIDIA driver 621.47. Both native release-profile binaries report v0.8.3 and kernel build `3a4cc17a1be80264`.
