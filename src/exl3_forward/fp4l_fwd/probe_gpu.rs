@@ -6,6 +6,8 @@ use super::*;
 #[cfg(all(windows, target_arch = "aarch64"))]
 mod routing;
 #[cfg(all(windows, target_arch = "aarch64"))]
+mod scalar_gate;
+#[cfg(all(windows, target_arch = "aarch64"))]
 mod lt_warmup;
 #[cfg(all(windows, target_arch = "aarch64"))]
 mod split_k;
@@ -317,8 +319,9 @@ fn probe_sg_gate(dev: &Arc<CudaDevice>, l: &Launcher, seed: &mut u64, fails: &mu
     let ids = dev.htod_sync_copy(&vec![0i32; m])?;            // k = 1, expert 0 ...
     let slotmap = dev.htod_sync_copy(&vec![-1i32; 512])?;     // ... absent: only the shared term
     let wts = dev.htod_sync_copy(&vec![0f32; m])?;
-    let cand = dev.htod_sync_copy(&vec![-1i32; m])?;
-    let yd = dev.alloc_zeros::<u16>(m * h)?;
+    // The single-GPU prefill combine dereferences every cand, even when its weight is zero.
+    let cand = dev.htod_sync_copy(&vec![0i32; m])?;
+    let yd = dev.htod_sync_copy(&vec![0u16; m * h])?;
     let mut total_bad = 0usize;
     for s_exp in [0i32, -6, -12, -20, 1] {
         let s = 2f32.powi(s_exp);
@@ -377,6 +380,8 @@ pub fn probe_gpu(dir: &str) -> Result<()> {
     load_module(&dev)?;
     let s = crate::gpu::fork_blocking_stream(&dev);
     let l = Launcher { dev: &dev, stream: &s };
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    scalar_gate::check(&dev, &l, &fp)?;
     #[cfg(all(windows, target_arch = "aarch64"))]
     routing::check(&dev, &l)?;
     #[cfg(all(windows, target_arch = "aarch64"))]

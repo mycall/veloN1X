@@ -48,7 +48,7 @@ impl FwdModel {
     }
 
     /// The `x` the combine kernels dot with `moe.sg`: sc.x, or — FP4L stored-bf16 gate (sg_bf) — the gate channels
-    /// xf_sg_gate wrote this step (moe.sg then holds the channel constants). Every combine site reads it here.
+    /// xf_sg_gate wrote this step (moe.sg then holds the channel constants). The scalar combine reads its gate directly.
     pub(crate) fn gate_x(&self, sc: &Scratch, moe: &MoeLayer) -> u64 {
         match (moe.sg_bf.as_ref(), sc.fxs.as_ref()) {
             (Some(_), Some(f)) => *f.xg.device_ptr() as u64,

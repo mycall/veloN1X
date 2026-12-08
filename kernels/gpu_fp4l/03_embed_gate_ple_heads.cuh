@@ -308,20 +308,23 @@ extern "C" __global__ void xf_embed_resid_bf(float* __restrict__ resid, const ui
 // (below 2^-25 the windows drop bits under 2^-48, where the fp32 sigmoid is 0.5 regardless; |L| > 65504
 // is clamped to 65504, where it is exactly 0 or 1). grid M, block 256; xg [M][h] whose columns >= 6 the
 // caller keeps zero (zeroed at allocation, never written).
+__device__ __forceinline__ float xf_sg_logit(const uint16_t* sg, const __half* x, int h, float* sm) {
+    const int tid = threadIdx.x;
+    float part = 0.0f;
+    for (int c = tid; c < h; c += 256) part += xf_b2f(sg[c]) * xf_h2f(x[c]);
+    sm[tid] = part;
+    __syncthreads();
+    for (int s2 = 128; s2 > 0; s2 >>= 1) { if (tid < s2) sm[tid] += sm[tid + s2]; __syncthreads(); }
+    return sm[0];
+}
 extern "C" __global__ void xf_sg_gate(__half* __restrict__ xg, const uint16_t* __restrict__ sg,
                                       const __half* __restrict__ x, int h, int M) {
     XF_PDL_ENTRY();
     const int m = blockIdx.x;
     if (m >= M) return;
     __shared__ float sm[256];
-    const int tid = threadIdx.x;
-    float part = 0.0f;
-    for (int c = tid; c < h; c += 256) part += xf_b2f(sg[c]) * xf_h2f(x[(long long)m * h + c]);
-    sm[tid] = part;
-    __syncthreads();
-    for (int s2 = 128; s2 > 0; s2 >>= 1) { if (tid < s2) sm[tid] += sm[tid + s2]; __syncthreads(); }
-    if (tid == 0) {
-        const float L = sm[0];
+    const float L = xf_sg_logit(sg, x + (long long)m * h, h, sm);
+    if (threadIdx.x == 0) {
         float a = fminf(fabsf(L), 65504.0f);
         const bool neg = L < 0.0f;
         const int lo[6] = {5, -6, -17, -28, -39, -48};   // window bottoms

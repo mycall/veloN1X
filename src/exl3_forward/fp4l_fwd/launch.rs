@@ -91,6 +91,37 @@ pub(crate) fn sg_gate(l: &Launcher, xg: u64, sg_bf: &CudaSlice<u16>, x: u64, h: 
     xflaunch!(l, "xf_sg_gate", (m as u32, 1, 1), (256, 1, 1), 0, (xg, sg_bf, x, h as i32, m as i32))
 }
 
+pub(crate) fn sg_scalar_on() -> bool {
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            let option = crate::opt!("n1x-scalar-shared-gate");
+            let enabled = crate::opts::is_on_value(crate::opts::get(option).as_deref().unwrap_or(option.def().def));
+            crate::reprintln!("[N1X] single-GPU FP4L shared-expert gate uses {}",
+                              if enabled { "scalar sigmoid and tiled combine" } else { "FP16 channels and trunk combine" });
+            enabled
+        })
+    }
+    #[cfg(not(all(windows, target_arch = "aarch64")))]
+    { false }
+}
+
+pub(crate) fn sg_scalar(l: &Launcher, gate: &CudaSlice<f32>, sg: &CudaSlice<u16>, x: &CudaSlice<u16>,
+                        h: usize, m: usize) -> Result<()> {
+    crate::metrics::fp4l_twin("shared_gate");
+    xflaunch!(l, "xf_sg_scalar", (m as u32, 1, 1), (256, 1, 1), 0, (gate, sg, x, h as i32, m as i32))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sg_combine(l: &Launcher, out: &mut CudaSlice<u16>, yd: &CudaSlice<u16>, ysh: &CudaSlice<u16>,
+                         indices: &CudaSlice<i32>, wts: &CudaSlice<f32>, slotmap: Option<&CudaSlice<i32>>,
+                         gate: &CudaSlice<f32>, k: usize, h: usize, m: usize) -> Result<()> {
+    let slots = slotmap.map_or(0, |s| *s.device_ptr() as u64);
+    xflaunch!(l, "xf_sg_combine", (m as u32, h.div_ceil(256) as u32, 1), (256, 1, 1), 0,
+              (out, yd, ysh, indices, wts, slots, gate, k as i32, h as i32, m as i32))
+}
+
 /// The n-gram norm twins with the stored fp32 weights: `which` 0 = key (xq_ple_norm_f16: f16 in, f32 out),
 /// 1 = query (xq_ple_norm_f32: f32 in, f32 out), 2 = conv (xq_ple_norm_hh: f16 in, f16 out). grid rows*4, block 256.
 pub(crate) fn ple_norm_f(l: &Launcher, which: u8, x: u64, w: &CudaSlice<f32>, out: u64, rows: usize, eps: f32) -> Result<()> {

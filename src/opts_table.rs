@@ -324,6 +324,9 @@ pub const REG: &[Opt] = &[
     Opt { flag: "n1x-fuse-expert-decode", env: "", ty: Ty::Bool, def: "on", cat: Cat::Exl3, scope: Scope::Local, vis: Vis::Adv,
           help: "Fuse 2560x640 NVFP4 expert gate/up and SiLU during native N1X decode and verification at widths 1 through 16 with E2M1 hardware conversion." },
     #[cfg(all(windows, target_arch = "aarch64"))]
+    Opt { flag: "n1x-scalar-shared-gate", env: "", ty: Ty::Bool, def: "on", cat: Cat::Exl3, scope: Scope::Local, vis: Vis::Adv,
+          help: "Compute the stored BF16 shared-expert gate once per row for single-GPU FP4-Local prefill, decode and verification. Set off to use the FP16 channel combine." },
+    #[cfg(all(windows, target_arch = "aarch64"))]
     Opt { flag: "n1x-fp4l-image", env: "", ty: Ty::Choice(&["auto", "ptx", "cubin"]), def: "auto", cat: Cat::Load, scope: Scope::Local, vis: Vis::Adv,
           help: "FP4-Local GPU module on native Windows ARM64. auto uses the embedded sm_121a cubin when available and falls back to PTX on a load error. ptx forces driver JIT. cubin requires an sm_121a-capable device and a build with the n1x-cubin feature." },
     Opt { flag: "fp4l-mtp-sidecar", env: "", ty: Ty::Choice(&["auto", "off"]), def: "auto", cat: Cat::Spec, scope: Scope::Spmd, vis: Vis::Adv,

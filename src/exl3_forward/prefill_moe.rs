@@ -585,10 +585,15 @@ lists (the device-routed path serves 3-, 4- and 5-bit)", moe.bits);
         let h = self.cfg.hidden_size;
         let topk = self.cfg.num_experts_per_tok;
         let mi = moe.sh_down.k as usize; // TP-B: the rank's shared-expert slice (640 at TP=1)
-        // FP4L --fp4l-plain exact: the chunk's shared-gate channels (the combine below / the EP combine read them)
+        // Routing is complete, so logits_r can hold one shared gate per row until the combine.
+        let scalar_gate = moe.sg_bf.is_some() && self.tp.is_none() && moe.ep.is_none() && fp4l_fwd::sg_scalar_on();
         if let Some(sgb) = moe.sg_bf.as_ref() {
-            let g = psc.fxg.as_ref().context("FP4L shared gate: the prefill scratch has no channel buffer")?;
-            fp4l_fwd::sg_gate(l, *g.device_ptr() as u64, sgb, *psc.x.device_ptr() as u64, h, c)?;
+            if scalar_gate {
+                fp4l_fwd::sg_scalar(l, &psc.logits_r, sgb, &psc.x, h, c)?;
+            } else {
+                let g = psc.fxg.as_ref().context("FP4L shared gate: the prefill scratch has no channel buffer")?;
+                fp4l_fwd::sg_gate(l, *g.device_ptr() as u64, sgb, *psc.x.device_ptr() as u64, h, c)?;
+            }
         }
         // shared expert (dense wide path)
         exl3_chain_rb(l, &moe.sh_gate, &psc.x, &mut psc.chain_xh, &mut psc.chain_yraw, &mut psc.sh1, c, &psc.chain_ws, rb)?;
@@ -601,10 +606,15 @@ lists (the device-routed path serves 3-, 4- and 5-bit)", moe.bits);
             // TP-B: this rank's FP32 partial (local picks + its shared term) -> all-reduce -> f16
             return self.ep_combine_reduce_rows(l, psc, moe, ep, c);
         }
-        let gx = self.gate_x_rows(psc, moe);
-        xqlaunch!(l, "xq_moe_combine_rows", (c as u32, 1, 1), (1024, 1, 1), 4096,
-                 (&mut psc.moe_out, &psc.yd, &psc.ysh, &psc.cand, &psc.wts, &moe.sg, gx,
-                  topk as i32, h as i32, c as i32))?;
+        if scalar_gate {
+            fp4l_fwd::sg_combine(l, &mut psc.moe_out, &psc.yd, &psc.ysh, &psc.cand, &psc.wts, None,
+                                 &psc.logits_r, topk, h, c)?;
+        } else {
+            let gx = self.gate_x_rows(psc, moe);
+            xqlaunch!(l, "xq_moe_combine_rows", (c as u32, 1, 1), (1024, 1, 1), 4096,
+                     (&mut psc.moe_out, &psc.yd, &psc.ysh, &psc.cand, &psc.wts, &moe.sg, gx,
+                      topk as i32, h as i32, c as i32))?;
+        }
         // TP-B xtp diagnostic (eager TP=1 reference only): the reduction-site ulp floor, prefill rows.
         if xtp::moe_ulp_armed() && self.tp.is_none() && !stream_capturing(l) {
             self.moe_ulp_perturb_buf(&mut psc.moe_out, c)?;

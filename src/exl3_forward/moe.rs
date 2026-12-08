@@ -543,12 +543,15 @@ impl FwdModel {
         xqlaunch!(l, "xq_had_svh_multi", ((emax * m as i32 * (h as i32 / 128)) as u32, 1, 1), (32, 1, 1), 0,
                  (&sc.yd_raw, &moe.svh_d, &sc.idxmap, &mut sc.yd, m as i32, h as i32, &sc.esel))?;
         }
-        // FP4L --fp4l-plain exact: the shared-expert gate logit from the stored bf16 gate, as the channels the
-        // trunk's combine kernels pair with `sg` (xf_sg_gate; read by the combine below and, on EP layers, by
-        // ep_combine_reduce). It reads only sc.x, like the shared expert, and rides the routed branch.
+        // The gate reads sc.x on the routed branch. EP consumes the channel representation in ep_combine_reduce.
+        let scalar_gate = moe.sg_bf.is_some() && self.tp.is_none() && moe.ep.is_none() && fp4l_fwd::sg_scalar_on();
         if let Some(sgb) = moe.sg_bf.as_ref() {
-            let fxs = sc.fxs.as_ref().context("FP4L shared gate: the Scratch has no FP4L buffers")?;
-            fp4l_fwd::sg_gate(l, *fxs.xg.device_ptr() as u64, sgb, *sc.x.device_ptr() as u64, h, m)?;
+            if scalar_gate {
+                fp4l_fwd::sg_scalar(l, &sc.moe_sgv, sgb, &sc.x, h, m)?;
+            } else {
+                let fxs = sc.fxs.as_ref().context("FP4L shared gate: the Scratch has no FP4L buffers")?;
+                fp4l_fwd::sg_gate(l, *fxs.xg.device_ptr() as u64, sgb, *sc.x.device_ptr() as u64, h, m)?;
+            }
         }
         // WP27: routed branch ends here (its tail joins at the combine); the shared expert
         // restarts from the fork base (the hc mixer that wrote sc.x).
@@ -561,11 +564,15 @@ impl FwdModel {
         self.shared_down(l, sc, moe, m)?; // W4/DENSE: silu folded into the down (else xq_silu_mul + chain)
         wp27.side_end()?;
         wp27.join(&wp27_routed)?; // WP27: the combine reads yd/ids/wts/slotmap (routed) + ysh (shared)
-        // FP4L: the gate's x is the channel buffer when the gate is the stored bf16 one (see above)
-        let gx = self.gate_x(sc, moe);
-        xqlaunch!(l, "xq_moe_combine", (m as u32, 1, 1), (1024, 1, 1), 4096,
-                 (&mut sc.moe_out, &sc.yd, &sc.ysh, &sc.ids, &sc.wts, &sc.slotmap, &moe.sg, gx,
-                  topk as i32, h as i32, m as i32))?;
+        if scalar_gate {
+            fp4l_fwd::sg_combine(l, &mut sc.moe_out, &sc.yd, &sc.ysh, &sc.ids, &sc.wts, Some(&sc.slotmap),
+                                 &sc.moe_sgv, topk, h, m)?;
+        } else {
+            let gx = self.gate_x(sc, moe);
+            xqlaunch!(l, "xq_moe_combine", (m as u32, 1, 1), (1024, 1, 1), 4096,
+                     (&mut sc.moe_out, &sc.yd, &sc.ysh, &sc.ids, &sc.wts, &sc.slotmap, &moe.sg, gx,
+                      topk as i32, h as i32, m as i32))?;
+        }
         if let (Some(sel), true) = (wp20, wp20_chk) {
             self.moe_wp20_xcheck(l, sc, moe, m, emax, sel)?;
         }

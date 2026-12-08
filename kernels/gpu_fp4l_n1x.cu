@@ -1,6 +1,43 @@
 #include "gpu_fp4l.cu"
 #include <type_traits>
 
+// Single-GPU path. Compute exactly the sigmoid formerly reconstructed by the
+// channel reduction, including its 2^-48 low bit and fminf's NaN treatment.
+extern "C" __global__ void xf_sg_scalar(float* __restrict__ gate, const uint16_t* __restrict__ sg,
+                                        const __half* __restrict__ x, int h, int M) {
+    XF_PDL_ENTRY();
+    const int row = blockIdx.x;
+    if (row >= M) return;
+    __shared__ float sm[256];
+    const float logit = xf_sg_logit(sg, x + (long long)row * h, h, sm);
+    if (threadIdx.x == 0) {
+        const float mag = floorf(fminf(fabsf(logit), 65504.0f) * 0x1p48f) * 0x1p-48f;
+        gate[row] = xf_sig(logit < 0.f ? -mag : mag);
+    }
+}
+
+// Give independent hidden tiles to different CTAs. Decode looks up grouped
+// [slot][M] rows and skips absent slots. Prefill already has compact row indices.
+extern "C" __global__ void xf_sg_combine(__half* __restrict__ out, const __half* __restrict__ yd,
+        const __half* __restrict__ ysh, const int* __restrict__ indices, const float* __restrict__ wts,
+        const int* __restrict__ slotmap, const float* __restrict__ gate, int k, int h, int M) {
+    XF_PDL_ENTRY();
+    const int row = blockIdx.x, col = blockIdx.y * blockDim.x + threadIdx.x;
+    if (col >= h) return;
+    const long long i = (long long)row * h + col, first = (long long)row * k;
+    float acc = gate[row] * xf_h2f(ysh[i]);
+    for (int j = 0; j < k; ++j) {
+        long long src = indices[first + j];
+        if (slotmap) {
+            const int slot = slotmap[src];
+            if (slot < 0) continue;
+            src = (long long)slot * M + row;
+        }
+        acc += wts[first + j] * xf_h2f(yd[src * h + col]);
+    }
+    out[i] = xf_f2h(acc);
+}
+
 // One 48-column tile per GDN projection. The existing GEMM writes FP32 slabs.
 // The last CTA sums the 24 live column pairs per row in increasing slab order.
 extern "C" __global__ void __launch_bounds__(96) xf_mx8_fixup48(
