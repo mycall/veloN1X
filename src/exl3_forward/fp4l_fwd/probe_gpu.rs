@@ -10,6 +10,8 @@ mod lt_warmup;
 #[cfg(all(windows, target_arch = "aarch64"))]
 mod split_k;
 #[cfg(all(windows, target_arch = "aarch64"))]
+mod index_keys;
+#[cfg(all(windows, target_arch = "aarch64"))]
 mod decode_gu;
 
 // ================================================================================================
@@ -381,6 +383,8 @@ pub fn probe_gpu(dir: &str) -> Result<()> {
     lt_warmup::check(&dev, &l)?;
     #[cfg(all(windows, target_arch = "aarch64"))]
     split_k::check(&dev, &l, &fp)?;
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    index_keys::check(&dev, &l, &fp)?;
     let mut fails = 0usize;
     let mut seed = 0x5EED_F4F4u64;
 

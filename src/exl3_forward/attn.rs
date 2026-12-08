@@ -162,9 +162,8 @@ impl FwdModel {
     /// separately stages all Q/K heads before normalizing the query columns.
     pub(super) fn qsa_write_dense_keys(&self, l: &Launcher, keys: u64, qk: &CudaSlice<u16>,
                      staged: &mut CudaSlice<u16>, positions: &CudaSlice<i32>, slots: &CudaSlice<i32>,
-                     rows: usize) -> Result<()> {
+                     rows: usize, pitch: usize) -> Result<()> {
         let hd = self.cfg.indexer_head_dim;
-        let pitch = (self.cfg.indexer_n_heads + 1) * hd;
         let grid = ((rows * hd).div_ceil(256) as u32, 1, 1);
         #[cfg(all(windows, target_arch = "aarch64"))]
         {
@@ -188,6 +187,43 @@ impl FwdModel {
                    pitch as i32, (pitch - hd) as i32, hd as i32, rows as i32))
     }
 
+    /// Full Q/K may already have been computed by the grouped attention inputs.
+    /// Return the actual row pitch so both the direct and staged cache writes
+    /// locate the trailing key head, including the masked re-prime path.
+    pub(super) fn qsa_dense_step_projection(&self, l: &Launcher, sc: &mut Scratch, q: &Quad,
+                                            m: usize, idx_pre: bool) -> Result<usize> {
+        if !idx_pre {
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            if fp4l_fwd::fx_dense_keys(l, q, &sc.x, &mut sc.qsa_qk, m, &sc.chain_ws, false, self.cfg.indexer_head_dim)? {
+                return Ok(self.cfg.indexer_head_dim);
+            }
+            exl3_chain(l, q, &sc.x, &mut sc.chain_xh, &mut sc.chain_yraw, &mut sc.qsa_qk, m, &sc.chain_ws)?;
+        }
+        Ok((self.cfg.indexer_n_heads + 1) * self.cfg.indexer_head_dim)
+    }
+
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    pub(super) fn qsa_try_key_only_rows(&self, l: &Launcher, psc: &mut PrefillScratch, q: &Quad,
+                                        keys: u64, rows: usize) -> Result<bool> {
+        let hd = self.cfg.indexer_head_dim;
+        if !fp4l_fwd::fx_dense_keys(l, q, &psc.x, &mut psc.qsa_qk, rows, &psc.chain_ws, true, hd)? {
+            return Ok(false);
+        }
+        self.qsa_write_dense_keys(l, keys, &psc.qsa_qk, &mut psc.qsa_qkb, &psc.pos_rows, &psc.slot_rows, rows, hd)?;
+        Ok(true)
+    }
+
+    /// Shared by dense-only single-slot prefill, packed head fill and wide verify.
+    pub(super) fn qsa_project_dense_rows(&self, l: &Launcher, psc: &mut PrefillScratch, q: &Quad,
+                                         keys: u64, rows: usize) -> Result<()> {
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        if self.qsa_try_key_only_rows(l, psc, q, keys, rows)? { return Ok(()); }
+        let rb = self.recon_bufs(psc);
+        exl3_chain_rb(l, q, &psc.x, &mut psc.chain_xh, &mut psc.chain_yraw, &mut psc.qsa_qk, rows, &psc.chain_ws, &rb)?;
+        let pitch = (self.cfg.indexer_n_heads + 1) * self.cfg.indexer_head_dim;
+        self.qsa_write_dense_keys(l, keys, &psc.qsa_qk, &mut psc.qsa_qkb, &psc.pos_rows, &psc.slot_rows, rows, pitch)
+    }
+
     /// `idx_pre`: sc.qsa_qk already holds this step's indexer projection (W4/DENSE attention group,
     /// attn_in_chains — the same exl3 chain, same bits), so the chain is not re-run here.
     pub(super) fn qsa_keys_append_dense(&self, l: &Launcher, sc: &mut Scratch, a: &AttnLayer, att_i: usize, m: usize,
@@ -199,10 +235,8 @@ impl FwdModel {
         let (hdx, heads) = (cfg.indexer_head_dim, cfg.indexer_n_heads);
         let qk_dim = (heads + 1) * hdx;
         if sc.qsa_qk.len() < m * qk_dim { return Ok(()); }
-        if !idx_pre {
-            exl3_chain(l, &ix.qk, &sc.x, &mut sc.chain_xh, &mut sc.chain_yraw, &mut sc.qsa_qk, m, &sc.chain_ws)?;
-        }
-        self.qsa_write_dense_keys(l, keys_p, &sc.qsa_qk, &mut sc.qsa_qkb, &sc.pos, &sc.slot_ids, m)?;
+        let pitch = self.qsa_dense_step_projection(l, sc, &ix.qk, m, idx_pre)?;
+        self.qsa_write_dense_keys(l, keys_p, &sc.qsa_qk, &mut sc.qsa_qkb, &sc.pos, &sc.slot_ids, m, pitch)?;
         if let (Some(pool_p), Some(params)) = (self.qsa_pool_p(att_i), ix.params.as_ref()) {
             let nblk_stride = (self.max_pos / cfg.indexer_compress_ratio).max(1);
             let geom: u64 = crate::gpu::pack_qsa_geom(self.max_pos, 0, nblk_stride);
@@ -224,13 +258,8 @@ impl FwdModel {
         let qk_dim = (heads + 1) * hdx;
         // prefill scratch sizes the indexer buffers only when QSA can engage (qsa_on)
         if psc.qsa_qk.len() < c * qk_dim || psc.qsa_qkb.len() < c * qk_dim || psc.pos_rows.len() < c { return Ok(()); }
-        pf_chain_check_n(&ix.qk, c, &psc.chain_xh, &psc.chain_yraw)?; // PFX1 (c)
-        // TP2BIT5 #26 Fix 5: rb wired — Pack A's index_qk_proj is 6-bit; without the recon
-        // buffers this chain refuses at the wide arm (F3 forced-reconstruct needs rb). The
-        // indexer quad (2560x640) always fits the trunk-sized recon staging.
-        let rb = self.recon_bufs(psc);
-        exl3_chain_rb(l, &ix.qk, &psc.x, &mut psc.chain_xh, &mut psc.chain_yraw, &mut psc.qsa_qk, c, &psc.chain_ws, &rb)?;
-        self.qsa_write_dense_keys(l, keys_p, &psc.qsa_qk, &mut psc.qsa_qkb, &psc.pos_rows, &psc.slot_rows, c)?;
+        pf_chain_check_n(&ix.qk, c, &psc.chain_xh, &psc.chain_yraw)?;
+        self.qsa_project_dense_rows(l, psc, &ix.qk, keys_p, c)?;
         self.qsa_pool_range(l, a, att_i, keys_p, slot, pos0, c)?;
         Ok(())
     }

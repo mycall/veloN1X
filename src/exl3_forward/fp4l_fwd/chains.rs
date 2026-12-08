@@ -9,6 +9,53 @@ fn mx8_threads(n: usize) -> u32 {
     32 * n.div_ceil(16).clamp(1, 8) as u32
 }
 
+/// The last 128 outputs of the Flash-Next indexer are one key head. Both MXFP8
+/// arrays are laid out by 16-output fragment, so the tail is a contiguous view.
+/// Keep the full projection's split count, group scales and FP16 epilogue.
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub(crate) fn fx_dense_keys(l: &Launcher, q: &Quad, x: &CudaSlice<u16>, y: &mut CudaSlice<u16>,
+                            m: usize, ws: &CudaSlice<f32>, wide: bool, hd: usize) -> Result<bool> {
+    let Some(FxW::Mx8 { w, s }) = q.fx.as_deref() else { return Ok(false) };
+    if (q.k, q.n, hd) != (2560, 640, 128) || q.rowpar || (wide && m > 16 && prefill_dense_lt()) {
+        return Ok(false);
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        let opt = crate::opt!("n1x-dense-key-projection");
+        crate::opts::is_on_value(crate::opts::get(opt).as_deref().unwrap_or(opt.def().def))
+    }) { return Ok(false); }
+    let k = q.k as usize;
+    let offset = (q.n as usize - hd) * k;
+    anyhow::ensure!(m > 0 && m * k <= x.len() && m * hd <= y.len()
+                    && offset + hd * k <= w.len() && (offset + hd * k) / 32 <= s.len(),
+                    "dense indexer projection buffers too small for {m} rows");
+    let (w, s) = (*w.device_ptr() + offset as u64, *s.device_ptr() + (offset / 32) as u64);
+    let (xp, yp) = (*x.device_ptr(), *y.device_ptr());
+    crate::metrics::fp4l_gemm("mxfp8", m);
+    let tiled = m > 16 && wide;
+    if tiled {
+        xflaunch!(l, "xf_mx8_tc", (m.div_ceil(128) as u32, 1, 1), (256, 1, 1), 0,
+                  (w, s, xp, yp, 0u64, m as i32, k as i32, hd as i32))?;
+    } else {
+        let ks = q.ks.max(1);
+        anyhow::ensure!(k % (128 * ks as usize) == 0 && (ks == 1 || ws.len() >= ks as usize * m.min(16) * hd),
+                        "dense indexer split-K workspace or geometry mismatch (ks={ks}, m={m})");
+        let cnt = if ks > 1 { *q.cnt.device_ptr() } else { 0 };
+        for row in (0..m).step_by(16) {
+            let mb = (m - row).min(16);
+            xflaunch!(l, "xf_mx8_gemm", (1, ks, 1), (mx8_threads(hd), 1, 1), 0,
+                      (w, s, xp + (row * k * 2) as u64, yp + (row * hd * 2) as u64, 0u64,
+                       ws, cnt, mb as i32, k as i32, hd as i32, ks as i32))?;
+        }
+    }
+    static SHORT: std::sync::Once = std::sync::Once::new();
+    static WIDE: std::sync::Once = std::sync::Once::new();
+    (if tiled { &WIDE } else { &SHORT }).call_once(||
+        eprintln!("[N1X] dense key-only MXFP8 projection rows={m} outputs={hd}/{} kernel={}",
+                  q.n, if tiled { "xf_mx8_tc" } else { "xf_mx8_gemm" }));
+    Ok(true)
+}
+
 // ------------------------------------------------------------------------------------------------
 // Dense dispatch
 // ------------------------------------------------------------------------------------------------

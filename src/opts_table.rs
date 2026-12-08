@@ -311,7 +311,10 @@ pub const REG: &[Opt] = &[
           help: "Allow two compatible decoding lanes to share a speculative verify between another prompt's prefill chunks on native CC 12.1 with the FP4-Local DotH sidecar. Set off for the serial nested rounds." },
     #[cfg(all(windows, target_arch = "aarch64"))]
     Opt { flag: "n1x-dense-key-append", env: "", ty: Ty::Bool, def: "on", cat: Cat::Exl3, scope: Scope::Local, vis: Vis::Adv,
-          help: "Convert the dense QSA key head from FP16 directly into the BF16 slot cache. Set off to use full Q/K staging." },
+          help: "Convert the dense QSA key head from FP16 directly into the BF16 slot cache. Set off to stage the projection in BF16 before appending." },
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    Opt { flag: "n1x-dense-key-projection", env: "", ty: Ty::Bool, def: "on", cat: Cat::Exl3, scope: Scope::Local, vis: Vis::Adv,
+          help: "Project only the 128 key channels of the Flash-Next MXFP8 indexer on dense rows. Set off for the full 640-channel projection." },
     Opt { flag: "fp4l-e2m1", env: "", ty: Ty::Choice(&["cvt", "int"]), def: "cvt", cat: Cat::Exl3, scope: Scope::Spmd, vis: Vis::Adv,
           help: "FP4-Local packs: the E2M1 decode inside the NVFP4 expert kernels — cvt (the SM12x cvt.rn.f16x2.e2m1x2, default) or int (the exact integer twin; A/B and fallback). Both produce the same f16 bits. Rides TpConfig" },
     #[cfg(all(windows, target_arch = "aarch64"))]

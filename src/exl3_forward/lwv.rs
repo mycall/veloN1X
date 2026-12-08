@@ -442,9 +442,7 @@ impl FwdModel {
         let (hdx, heads) = (cfg.indexer_head_dim, cfg.indexer_n_heads);
         let qk_dim = (heads + 1) * hdx;
         anyhow::ensure!(psc.qsa_qk.len() >= r * qk_dim && psc.qsa_qkb.len() >= r * qk_dim, "wide verify: indexer buffers narrower than {r} rows");
-        let rb = self.recon_bufs(psc);
-        exl3_chain_rb(l, &ix.qk, &psc.x, &mut psc.chain_xh, &mut psc.chain_yraw, &mut psc.qsa_qk, r, &psc.chain_ws, &rb)?;
-        self.qsa_write_dense_keys(l, keys_p, &psc.qsa_qk, &mut psc.qsa_qkb, &psc.pos_rows, &psc.slot_rows, r)?;
+        self.qsa_project_dense_rows(l, psc, &ix.qk, keys_p, r)?;
         for sg in segs {
             self.qsa_pool_range(l, a, att_i, keys_p, sg[0] as usize, sg[3] as usize, sg[2] as usize)?;
         }

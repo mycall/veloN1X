@@ -442,15 +442,13 @@ impl FwdModel {
         let (hdx, heads) = (cfg.indexer_head_dim, cfg.indexer_n_heads);
         let qk_dim = (heads + 1) * hdx;
         if sc.qsa_qk.len() < m * qk_dim { return Ok(()); }
-        if !idx_pre {
-            exl3_chain(l, &ix.qk, &sc.x, &mut sc.chain_xh, &mut sc.chain_yraw, &mut sc.qsa_qk, m, &sc.chain_ws)?;
-        }
-        let ncnv = (m * qk_dim) as i64;
+        let pitch = self.qsa_dense_step_projection(l, sc, &ix.qk, m, idx_pre)?;
+        let ncnv = (m * pitch) as i64;
         xqlaunch!(l, "xq_qsa_h2b", ((((ncnv + 255) / 256).max(1)) as u32, 1, 1), (256, 1, 1), 0,
                   (&mut sc.qsa_qkb, &sc.qsa_qk, ncnv))?;
         xqlaunch!(l, "xq_qsa_key_write_dn", ((((m * hdx) as u32) + 255) / 256, 1, 1), (256, 1, 1), 0,
                   (keys_p, &sc.qsa_qkb, &sc.pos, &sc.slot_ids, self.max_pos as i32,
-                   qk_dim as i32, (heads * hdx) as i32, hdx as i32, m as i32, meta_p))?;
+                   pitch as i32, (pitch - hdx) as i32, hdx as i32, m as i32, meta_p))?;
         if let (Some(pool_p), Some(params)) = (self.qsa_pool_p(att_i), ix.params.as_ref()) {
             let nblk_stride = (self.max_pos / cfg.indexer_compress_ratio).max(1);
             let geom: u64 = crate::gpu::pack_qsa_geom(self.max_pos, 0, nblk_stride);

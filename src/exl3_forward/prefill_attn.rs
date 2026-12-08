@@ -646,7 +646,16 @@ impl FwdModel {
             && psc.pos_rows.len() >= c;
         let any_sparse = segs.iter().any(|sg| a.idx.is_some() && self.qsa_live(sg.pos0 + sg.n - 1));
         anyhow::ensure!(!any_sparse || idx_live, "PACKPF: sparse rows without the indexer buffers");
-        if idx_live { self.qsa_pf_index_rows(l, psc, a, att_i, c)?; }
+        if idx_live {
+            // A single sparse row consumes the full Q/K layout. On an entirely
+            // dense packed pass the MXFP8 indexer only needs to append raw keys.
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            let keys_appended = !any_sparse && self.qsa_try_key_only_rows(
+                l, psc, &a.idx.as_ref().unwrap().qk, self.qsa_keys_p(att_i).unwrap(), c)?;
+            #[cfg(not(all(windows, target_arch = "aarch64")))]
+            let keys_appended = false;
+            if !keys_appended { self.qsa_pf_index_rows(l, psc, a, att_i, c)?; }
+        }
         for sg in segs {
             let (pos0, n) = (sg.pos0, sg.n);
             let t = if a.idx.is_some() && self.qsa_live(pos0 + n - 1) {
@@ -676,9 +685,7 @@ impl FwdModel {
         let qk_dim = (heads + 1) * hdx;
         if psc.qsa_qk.len() < c * qk_dim || psc.qsa_qkb.len() < c * qk_dim || psc.pos_rows.len() < c { return Ok(()); }
         pf_chain_check_n(&ix.qk, c, &psc.chain_xh, &psc.chain_yraw)?;
-        let rb = self.recon_bufs(psc);
-        exl3_chain_rb(l, &ix.qk, &psc.x, &mut psc.chain_xh, &mut psc.chain_yraw, &mut psc.qsa_qk, c, &psc.chain_ws, &rb)?;
-        self.qsa_write_dense_keys(l, keys_p, &psc.qsa_qk, &mut psc.qsa_qkb, &psc.pos_rows, &psc.slot_rows, c)?;
+        self.qsa_project_dense_rows(l, psc, &ix.qk, keys_p, c)?;
         for sg in segs { self.qsa_pool_range(l, a, att_i, keys_p, sg.slot, sg.pos0, sg.n)?; }
         Ok(())
     }
