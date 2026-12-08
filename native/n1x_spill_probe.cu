@@ -21,9 +21,10 @@ static N1xBudget sample() {
     return b;
 }
 static void report(const char* phase, uint64_t held, const N1xBudget& b) {
-    std::printf("%s,%llu,%llu,%llu,%llu,%llu,%llu\n", phase,
+    std::printf("%s,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n", phase,
         (unsigned long long)held,(unsigned long long)b.local_budget,(unsigned long long)b.local_usage,
-        (unsigned long long)b.cuda_free,(unsigned long long)b.host_available,(unsigned long long)b.commit_available);
+        (unsigned long long)b.cuda_free,(unsigned long long)b.host_available,(unsigned long long)b.commit_available,
+        (unsigned long long)b.adapter_dedicated_usage,(unsigned long long)b.adapter_shared_usage);
     std::fflush(stdout);
 }
 static bool room(const N1xBudget& b, uint64_t next) {
@@ -54,7 +55,7 @@ int main(int argc, char** argv) {
     uint32_t* errors=nullptr;
     check(cudaMalloc(&errors,sizeof(*errors))); check(cudaMemset(errors,0,sizeof(*errors)));
     std::vector<uint32_t*> blocks;
-    std::puts("phase,held_bytes,dxgi_budget,dxgi_usage,cuda_free,host_available,commit_available");
+    std::puts("phase,held_bytes,dxgi_budget,dxgi_usage,cuda_free,host_available,commit_available,adapter_dedicated_usage,adapter_shared_usage");
     report("start",0,sample());
     while (blocks.size()<target && room(sample(),GiB)) {
         uint32_t* p=nullptr;

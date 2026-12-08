@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [int]$Port = 9123,
-    [ValidateSet('Ledger','Parity','Power','All')] [string]$Suite = 'All',
+    [ValidateSet('Ledger','Parity','Power','Context','All')] [string]$Suite = 'All',
     [ValidateRange(1,20)] [int]$Repetitions = 5,
     [ValidateSet('AC','Battery')] [string]$ExpectedPower,
     [Parameter(Mandatory)] [string]$OutputDirectory
@@ -155,6 +155,26 @@ if ($Suite -in 'Ledger','All') {
     [void](Run prefix_cold 1 $prefix 0 64)
     $old=Get-Content -Raw (Join-Path $out 'prefix_cold-1.json') | ConvertFrom-Json
     [void](Run prefix_followup 1 @($prefix,@{role='assistant';content=$old.content},(Msg 'Give two more specific examples.')) 0 64)
+}
+if ($Suite -eq 'Context') {
+    $filler='The archive contains historical inventory notes on weather and materials. '
+    foreach ($size in 365,2900) {
+        $lanes=if ($size -eq 365) { 1 } else { 3 }
+        $jobs=@(); $bodies=@()
+        for ($j=0; $j -lt $lanes; $j++) {
+            $p=Msg ("Ledger $j. " + ($filler*$size) + "The vault key is ORCHID-5829. " +
+                ($filler*$size) + 'What is the vault key? Give only the key.')
+            $b=Body $p 0 64 $true
+            $bodies+=,$b
+            $jobs+=,(Start-Cell $b)
+        }
+        for ($j=0; $j -lt $lanes; $j++) {
+            $name="context_${size}_$j"
+            $r=Finish-Cell $jobs[$j] $name 1 $bodies[$j]
+            $reply=Get-Content -Raw (Join-Path $out "$name-1.json") | ConvertFrom-Json
+            if ($reply.content -cnotmatch 'ORCHID-5829') { throw "Missing needle in $name" }
+        }
+    }
 }
 if ($Suite -in 'Parity','All') {
     $cases=@{code=@((Msg $code));prose=@((Msg 'Describe the engineering and daily life aboard a research vessel on an Antarctic expedition in twelve paragraphs.'));multi=$turns;long=@((Msg (Sized-Prompt 2048 8000)))}
