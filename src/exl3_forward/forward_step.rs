@@ -82,33 +82,56 @@ impl FwdModel {
         let conv_dim = cfg.key_dim() * 2 + cfg.value_dim();
         let ck = cfg.conv_kernel;
 
-        // S-A3-e FIX: htod_copy_into asserts HOST.len == DST.len and the serve path runs
-        // m < width (one request prefills in its slot on a width-8 scratch). Stage with
-        // fresh exact-size allocations instead - every kernel grid is m-sized and all
-        // state addressing is slot-based for b < m, so nothing reads beyond m.
-        // S-A3-f Item 1: persistent width-sized staging buffers (htod_copy_into wants
-        // exact host len); lanes >= m stay zero — every consumer grid is m-sized and all
-        // state addressing is slot-based, so padded lanes are never read.
         let w = sc.toks.len();
         // WP02: a row past the window writes K/V (and reads cos_tab) out of bounds — refuse it.
         anyhow::ensure!(pos_host.iter().all(|&p| p < self.max_pos),
                         "forward_step: position {:?} outside the KV window (max_pos {})", pos_host, self.max_pos);
-        let mut toks_v = toks.to_vec();
-        toks_v.resize(w, 0);
-        self.dev.htod_copy_into(toks_v, &mut sc.toks)?;
-        let pos_h: Vec<i32> = pos_host.iter().map(|p| *p as i32).collect();
-        let mut pos_v = pos_h.clone();
-        pos_v.resize(w, 0);
-        self.dev.htod_copy_into(pos_v, &mut sc.pos)?;
-        let mut slotpos: Vec<i32> = vec![0; w * 2];
-        let mut sids_v: Vec<i32> = vec![0; w];
-        for (i, pp) in pos_host.iter().enumerate() {
-            slotpos[i * 2] = slots[i] as i32;
-            slotpos[i * 2 + 1] = *pp as i32;
-            sids_v[i] = slots[i] as i32;
+        let pinned_step = cfg!(all(windows, target_arch = "aarch64"))
+            && self.fxc.is_some() && sc.wp05.is_some() && wp05_on("step");
+        if pinned_step {
+            anyhow::ensure!(m <= pos_host.len() && pos_host.len() <= w && slots.len() >= pos_host.len(),
+                            "plain decode staging: {m} tokens, {} positions, {} slots, width {w}", pos_host.len(), slots.len());
+            let st = sc.wp05.as_mut().unwrap();
+            if st.inflight { self.dsync()?; st.inflight = false; }
+            // The next verification must rebuild any PLE rows that it precomputed here.
+            st.ple_pre = None;
+            let (steps, rest) = st.pin.i32s(0, w * 5).split_at_mut(w);
+            let (positions, rest) = rest.split_at_mut(w);
+            let (pairs, slot_ids) = rest.split_at_mut(w * 2);
+            steps[..m].copy_from_slice(toks);
+            steps[m..].fill(0);
+            for (i, (&pos, &slot)) in pos_host.iter().zip(slots).enumerate() {
+                positions[i] = pos as i32;
+                slot_ids[i] = slot as i32;
+                pairs[i * 2..i * 2 + 2].copy_from_slice(&[slot as i32, pos as i32]);
+            }
+            positions[pos_host.len()..].fill(0);
+            pairs[2 * pos_host.len()..].fill(0);
+            slot_ids[pos_host.len()..].fill(0);
+            // Set before the first enqueue. A later launch or transfer can fail while
+            // earlier copies are pending; the next user of this stage must drain them.
+            st.inflight = true;
+            st.pin.htod(st.off_toks(), *sc.toks.device_ptr(), w * 4)?;
+            st.pin.htod(st.off_pos(), *sc.pos.device_ptr(), w * 4)?;
+            st.pin.htod(st.off_slots(), *sc.slots.device_ptr(), w * 8)?;
+            st.pin.htod(st.off_sids(), *sc.slot_ids.device_ptr(), w * 4)?;
+        } else {
+            let mut toks_v = toks.to_vec();
+            toks_v.resize(w, 0);
+            self.dev.htod_copy_into(toks_v, &mut sc.toks)?;
+            let mut pos_v: Vec<i32> = pos_host.iter().map(|&p| p as i32).collect();
+            pos_v.resize(w, 0);
+            self.dev.htod_copy_into(pos_v, &mut sc.pos)?;
+            let mut slotpos = vec![0; w * 2];
+            let mut sids_v = vec![0; w];
+            for (i, &p) in pos_host.iter().enumerate() {
+                slotpos[i * 2] = slots[i] as i32;
+                slotpos[i * 2 + 1] = p as i32;
+                sids_v[i] = slots[i] as i32;
+            }
+            self.dev.htod_copy_into(slotpos, &mut sc.slots)?;
+            self.dev.htod_copy_into(sids_v, &mut sc.slot_ids)?;
         }
-        self.dev.htod_copy_into(slotpos, &mut sc.slots)?;
-        self.dev.htod_copy_into(sids_v, &mut sc.slot_ids)?;
         // S-A3-i: the graph is keyed by (width, regime) — the dense/sparse branch is a
         // capture-time property; each regime captures once per width on its first step.
         let qsa = self.qsa_live(pos_host.iter().copied().max().unwrap_or(0));
@@ -145,9 +168,18 @@ impl FwdModel {
         // S-A3-f Item 1b: PLE host half (ring + embedding bits) — pure host work plus a
         // padded upload into the persistent buffer; OUTSIDE the graphed kernel region.
         if self.ple.is_some() && crate::opts::var(crate::opt!("exl3-no-ple")).is_err() {
-            let mut emb_bits = vec![0u16; w * 2560];
-            self.ple_build_embed(m, toks, slots, &mut emb_bits)?;
-            self.dev.htod_copy_into(emb_bits, &mut sc.ple_emb)?;
+            if pinned_step {
+                let st = sc.wp05.as_mut().unwrap();
+                let offset = st.off_ple();
+                let emb = st.pin.u16s(offset, w * 2560);
+                self.ple_build_embed(m, toks, slots, emb)?;
+                emb[m * 2560..].fill(0);
+                st.pin.htod(offset, *sc.ple_emb.device_ptr(), w * 2560 * 2)?;
+            } else {
+                let mut emb_bits = vec![0u16; w * 2560];
+                self.ple_build_embed(m, toks, slots, &mut emb_bits)?;
+                self.dev.htod_copy_into(emb_bits, &mut sc.ple_emb)?;
+            }
         }
 
 
@@ -171,8 +203,21 @@ impl FwdModel {
         } else {
             self.forward_step_kernels(&l, sc, m, ladder.as_deref_mut(), dump_active, qsa, md)?;
         }
-        self.dsync()?;
-        let ids = self.dtoh(&sc.argmax)?;
+        let ids = if pinned_step {
+            let st = sc.wp05.as_mut().unwrap();
+            // All the stage copies use the legacy stream. Its DtoH follows both the
+            // HtoD from this token region and the graph/eager argmax on the blocking
+            // compute stream. A single host wait retires all three before host reuse.
+            st.pin.dtoh(st.off_toks(), *sc.argmax.device_ptr(), w * 4)?;
+            crate::host_wait::stream_wait(*self.dev.cu_stream())?;
+            st.inflight = false;
+            static ANNOUNCE: std::sync::Once = std::sync::Once::new();
+            ANNOUNCE.call_once(|| eprintln!("[N1X] plain decode used pinned step inputs and ordered argmax readback"));
+            st.pin.i32s(st.off_toks(), w).to_vec()
+        } else {
+            self.dsync()?;
+            self.dtoh(&sc.argmax)?
+        };
         if let Some(ld) = ladder.as_deref_mut() {
             if ld.active() {
                 ld.dump_u16(&self.dev, &sc.logits, "logits", self.cfg.vocab_size)?;

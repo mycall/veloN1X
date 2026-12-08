@@ -12,7 +12,8 @@ mod row_reuse;
 /// decode), `par` (prefill PLE: parallel build + pinned async upload -> sequential +
 /// htod_sync_copy), `pro` (prefill prologue: cos_tab gather + pinned async tables -> host
 /// RoPE loop + htod_sync_copy), `dds` (DDS round: one-sync pinned per-pass readback + PLE row
-/// interleave + packed pinned verify uploads -> the old per-pass sync + pageable copies).
+/// interleave + packed pinned verify uploads -> the old per-pass sync + pageable copies),
+/// `step` (native Windows ARM64 FP4L plain decode: pinned inputs and argmax readback -> pageable).
 pub(super) fn wp05_on(part: &str) -> bool {
     static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let v = V.get_or_init(|| crate::opts::var(crate::opt!("wp05-off")).unwrap_or_default());
