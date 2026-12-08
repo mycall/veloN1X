@@ -1,5 +1,20 @@
 # Qwen3.8 context limits on native Windows ARM64
 
+## Measured limits at the 8 GB setting
+
+The December 8 post-reboot trials used the same local DotH pack on the same 48-SM laptop, plugged in on the Balanced power scheme. Windows reported 7.99 GiB dedicated and 94.80 GiB shared, or 102.79 GiB combined. The pre-load DXGI local budget was 102.03 GiB and CUDA reported 101.84 GiB free. At the 96 GB setting these readings were 111.24 GiB combined, 110.49 GiB budget and 103.24 GiB free.
+
+| Clients | 96 GB context/client | 8 GB context/client | 8 GB aggregate prefill tok/s | 8 GB client decode tok/s, median (range) | 8 GB group wall s | Dedicated / shared GiB at sampled process-local peak |
+|---|---:|---:|---:|---:|---:|---:|
+| C1 | 262,144 | 262,144 | 1,538 | 28.95 | 174.7 | 7.22 / 78.63 |
+| C2 | 262,144 | 229,376 | 1,518 | 21.50 (0.93–42.07) | 305.0 | 7.37 / 82.00 |
+| C4 | 131,072 | 110,592 | 1,537 | 1.29 (0.87–26.34) | 292.3 | 7.40 / 81.88 |
+| C8 | 61,440 | 53,248 | 1,542 | 1.02 (0.61–14.46) | 284.1 | 7.44 / 82.04 |
+
+All 15 streams returned their own key and generated 128 tokens with zero cached prompt tokens. C1 reached the model's trained window. The next 4,096-token steps at C2, C4 and C8 were refused. C2 needed 101.86 GiB including reserve with 101.72 GiB available. C4 needed 101.95 GiB and C8 needed 102.45 GiB, each with 101.84 GiB available. The desktop and other allocations can move these boundaries. Each row is one timed group. C2, C4 and C8 processed shorter prompts than at 96 GB, so use the fixed-work AC comparison for wall-time differences. [8 GB per-client timings](N1X_8GB_CONTEXT_RUNS.csv) · [96 GB per-client timings](N1X_CONTEXT_RUNS.csv)
+
+All post-reboot runs used the existing `f6f0b965` native ARM64 executable (SHA-256 `58f12945e1d08030350244f8a167cf70944d86b46f04d1032eb7a9353ba8831b`). The observer sampled Windows GPU Process Memory counters by engine PID roughly every four seconds. The table reports dedicated and shared bytes from the same sample, selected by the highest process-local usage. After the timed runs, the staged executable passed its stored-weight FP4-Local GPU numerical probe with zero failing checks. The native checks also matched 2,591 PTX entry signatures, passed all three BF12 tests and seven admission cases, and matched 320 concurrent positioned reads.
+
 ## Measured limits at the 96 GB setting
 
 Qwen3.8 Flash-Next FP4-Local with DotH MTP served the following per-client windows on this laptop. Each row represents one simultaneous group on December 8, 2026. Every request finished all 128 output tokens with zero cached prompt tokens and returned its own key.
@@ -17,7 +32,7 @@ Large concurrent prefills delayed decode for clients that received their first t
 
 ## Workload
 
-Each client sent a separate, cold chat request to the local Qwen3.8 Flash-Next FP4-Local DotH-MTP pack (revision `7904531c3080aa486c51011d3d4161de1ad94e3f`). At C1, C2, C4 and C8 the server's configured batch width equaled the number of clients. The client prepared all payloads before dispatch, put a different vault key halfway through each prompt, and asked for the key followed by enough prose to measure decode. A short warm-up preceded the measured group. All timings in this report are from the original 96 GB firmware setting.
+Each client sent a separate, cold chat request to the local Qwen3.8 Flash-Next FP4-Local DotH-MTP pack (revision `7904531c3080aa486c51011d3d4161de1ad94e3f`). At C1, C2, C4 and C8 the server's configured batch width equaled the number of clients. The client prepared all payloads before dispatch, put a different vault key halfway through each prompt, and asked for the key followed by enough prose to measure decode. A short warm-up preceded the measured group. Both firmware settings used this workload.
 
 The search starts at the pack's 262,144-token trained window and steps down by 4,096 tokens per lane on a native memory-admission refusal. Each request uses the selected context minus 160 as input, with 128 output tokens and 32 positions of guard space. The server uses one N1X, Q8 KV, SSD-backed PLE, blocking GPU waits, the bundled MTP sidecar, lazy graph capture and disabled prefix checkpoints. These settings maximize the space available for context while retaining the production admission checks. Available WDDM and host budgets can move between launches.
 
@@ -51,20 +66,31 @@ Hardware coverage is limited to this 6,144-core laptop. The 5,120-core laptop an
 
 At the 96 GB setting, this laptop reported 95.99 GiB dedicated and 15.25 GiB shared. Windows reported a 110.49 GiB local budget and CUDA reported 103.24 GiB free before model loading. A separate CUDA test previously wrote and verified 97 GiB of simultaneous allocations. [Measured memory evidence](N1X_QWEN38_BENCHMARK.md#above-carveout-memory)
 
-Reducing the dedicated reservation increases the post-carveout pool. On a nominal 128 GB machine with an 8 GB reservation, the guide's 80% upper bound gives about 96 GB shared and 104 GB combined before platform reservations. Treat this as a sizing example. Read the actual dedicated, shared, CUDA-free and WDDM-budget values from the next boot's server logs. Compare the largest served context, prefill and decode per width using the same executable, model and prompt settings. If a width refuses even 4,096 tokens, retain its admission log. [NVIDIA unified memory architecture](https://docs.nvidia.com/rtx-spark/rtx-spark-porting-guide/latest/uma/) · [CUDA allocation and budgeting](https://docs.nvidia.com/rtx-spark/rtx-spark-porting-guide/latest/uma/umacuda.html)
+Reducing the dedicated reservation increases the post-carveout pool. On a nominal 128 GB machine with an 8 GB reservation, the guide's 80% upper bound gives about 96 GB shared and 104 GB combined before platform reservations. The post-reboot startup logs measured 102.79 GiB combined on this laptop. Compare the largest served context, prefill and decode per width using the same executable, model and prompt settings. If a width refuses even 4,096 tokens, retain its admission log. [NVIDIA unified memory architecture](https://docs.nvidia.com/rtx-spark/rtx-spark-porting-guide/latest/uma/) · [CUDA allocation and budgeting](https://docs.nvidia.com/rtx-spark/rtx-spark-porting-guide/latest/uma/umacuda.html)
 
-### Fixed-work AC wall time
+### Fixed-work AC wall time at 96 GB and 8 GB
 
 The 96 GB AC baseline already contains five rounds for each mode using the same local DotH pack. Each round measured one 2,048-token prompt with 128 generated tokens, then four simultaneous requests of the same size. For this historical fixed workload the server had three lanes, so the four-request wall time includes queueing. Total time runs from dispatch through the final stream marker. The raw baseline contains zero cached tokens on every measured request. [96 GB run data](N1X_QWEN38_RUNS.csv)
 
-| Mode | C1 median wall seconds (range) | Four-request median wall seconds (range) |
-|---|---:|---:|
-| Plain | 5.723 (5.599–5.873) | 15.198 (15.009–15.991) |
-| DotH MTP | 3.463 (3.212–4.293) | 11.735 (11.037–12.506) |
+| Mode | Clients | 96 GB median wall s (range) | 8 GB median wall s (range) | Change in median |
+|---|---:|---:|---:|---:|
+| Plain | 1 | 5.723 (5.599–5.873) | 6.837 (6.657–7.645) | +19.46% |
+| Plain | 4 | 15.198 (15.009–15.991) | 17.986 (17.389–18.671) | +18.35% |
+| DotH MTP | 1 | 3.463 (3.212–4.293) | 3.780 (3.492–4.727) | +9.15% |
+| DotH MTP | 4 | 11.735 (11.037–12.506) | 12.848 (11.893–13.590) | +9.48% |
 
-After the firmware change, repeat on AC using the same five rounds and the same server profile. Use a fresh server per mode and warm it with the same benchmark script. Verify the server reports `ctx=65536 batch=3` and `spec=plain` or `spec=mtp` for the corresponding run. Compare the median and full range for each workload. A positive `wall_change_pct` means the candidate took longer. The archived AC engine was `3f81241c`, kernel `3a4cc17a1be80264`. Record the candidate binary and kernel hashes, available budgets, measured cache counts, Windows power mode and any competing GPU workload. Sample the engine PID's Windows `GPU Process Memory` counters `Dedicated Usage` and `Shared Usage` during each trial. They distinguish the configured shared capacity from the memory the process used. For example, during the 96 GB C8 context run a process sample reported 96,805,822,464 bytes dedicated and 138,412,032 bytes shared. A changed engine, clock state, cached prefix or admission policy can also change wall time. If the original server profile cannot start, report its refusal and keep the capacity trial separate from the timing comparison.
+All 20 paired wall-time observations took longer at 8 GB. All 50 post-reboot responses matched the corresponding baseline text exactly. Each request used the same chat prompt and generation settings, reported zero cached input tokens and generated 128 tokens. Both timed servers had three lanes, a 65,536-token window and token tracing enabled. The four-client timer includes the fourth request waiting for a lane. [Paired round times](N1X_8GB_AC_WALL.csv)
 
-Start the plain server with `scripts/run_n1x.ps1 -Model DotH -Profile Benchmark -DisableMtp -DumpTokens -Port 9123`. Run the first client command below. Stop that server, start the DotH server with `scripts/run_n1x.ps1 -Model DotH -Profile Benchmark -Port 9123`, then run the second and third commands.
+| Mode | Median process dedicated / shared GiB at 96 GB | Median process dedicated / shared GiB at 8 GB | Median C1 decode tok/s, 96 GB → 8 GB | Median C1 first-content ms, 96 GB → 8 GB |
+|---|---:|---:|---:|---:|
+| Plain | 85.32 / 0.13 | 7.34 / 76.38 | 28.79 → 24.02 | 1,297 → 1,535 |
+| DotH MTP | 86.31 / 0.13 | 7.51 / 79.09 | 58.92 → 50.41 | 1,336 → 1,275 |
+
+The timed windows ran on AC under Windows Balanced. Median observed SM clocks went from 2,184 to 2,327 MHz for plain and from 2,119 to 2,190 MHz for DotH. The trials used one laptop, five rounds per mode and one carveout change. The 96 GB AC runs used engine commit `3f81241c`, the 8 GB runs used `f6f0b965`, and both used CUDA kernel build `3a4cc17a1be80264`. These timings measure the observed configuration difference. A controlled attribution to memory placement alone would require repeating both settings with the same executable. [Timestamped process memory](N1X_CARVEOUT_AC_MEMORY.csv)
+
+To reproduce the AC comparison, use a fresh server for each mode and the same five timed rounds. Confirm the startup log reports `ctx=65536 batch=3` and the expected `spec=plain` or `spec=mtp`. The benchmark checks AC before and after each round. Sample the Windows GPU Process Memory dedicated and shared counters for the engine PID during each timed window.
+
+Start the plain server with `scripts/run_n1x.ps1 -Model DotH -Profile Benchmark -DisableMtp -DumpTokens -Port 9123`. Run the first client command below. Stop that server, start the DotH server with `scripts/run_n1x.ps1 -Model DotH -Profile Benchmark -DumpTokens -Port 9123`, then run the second and third commands.
 
 ```powershell
 pwsh -NoProfile -File scripts/bench_n1x.ps1 -Port 9123 -Suite Power -ExpectedPower AC -Repetitions 5 -OutputDirectory target/8gb-plain-ac
