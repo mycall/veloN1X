@@ -1,4 +1,4 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Fused')]
 param(
     [ValidateSet('Base', 'DotH')] [string] $Model = 'Base',
     [string] $ModelsRoot = (Join-Path $env:USERPROFILE 'models'),
@@ -6,9 +6,10 @@ param(
     [ValidateSet('Smoke','Benchmark','Concurrent')] [string] $Profile = 'Smoke',
     [switch] $DisableMtp,
     [switch] $DumpTokens,
-    [switch] $FuseExpertGate,
+    [Parameter(ParameterSetName = 'Fused')] [switch] $FuseExpertGate,
     [ValidateSet('auto','ptx','cubin')] [string] $Fp4lImage = 'auto',
-    [ValidateSet('Serve', 'Probe', 'Preflight')] [string] $Mode = 'Serve'
+    [ValidateSet('Serve', 'Probe', 'Preflight')] [string] $Mode = 'Serve',
+    [Parameter(ParameterSetName = 'Unfused')] [switch] $DisableExpertGateFusion
 )
 $ErrorActionPreference = 'Stop'
 $name = 'Qwen3.8-Flash-Next-FP4-Local'
@@ -45,6 +46,7 @@ try {
     $params = @('--model-dir',$pack,'--no-update-check')
     if ($Fp4lImage -ne 'auto') { $params += @('--n1x-fp4l-image',$Fp4lImage) }
     if ($FuseExpertGate) { $params += @('--n1x-fuse-expert-gate','on') }
+    elseif ($DisableExpertGateFusion -or $PSBoundParameters.ContainsKey('FuseExpertGate')) { $params += @('--n1x-fuse-expert-gate','off') }
     if ($Mode -eq 'Probe') {
         $params += '--probe-fp4l-gpu'
     } else {

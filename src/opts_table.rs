@@ -309,8 +309,8 @@ pub const REG: &[Opt] = &[
     Opt { flag: "fp4l-e2m1", env: "", ty: Ty::Choice(&["cvt", "int"]), def: "cvt", cat: Cat::Exl3, scope: Scope::Spmd, vis: Vis::Adv,
           help: "FP4-Local packs: the E2M1 decode inside the NVFP4 expert kernels — cvt (the SM12x cvt.rn.f16x2.e2m1x2, default) or int (the exact integer twin; A/B and fallback). Both produce the same f16 bits. Rides TpConfig" },
     #[cfg(all(windows, target_arch = "aarch64"))]
-    Opt { flag: "n1x-fuse-expert-gate", env: "", ty: Ty::Bool, def: "off", cat: Cat::Exl3, scope: Scope::Local, vis: Vis::Adv,
-          help: "N1X FP4-Local prefill: fuse the 2560x640 NVFP4 gate and up projections with SiLU. Requires native E2M1 conversion; experimental, default off" },
+    Opt { flag: "n1x-fuse-expert-gate", env: "", ty: Ty::Bool, def: "on", cat: Cat::Exl3, scope: Scope::Local, vis: Vis::Adv,
+          help: "Fuse 2560x640 NVFP4 expert gate/up projections and SiLU in native N1X prefill with E2M1 hardware conversion. Set off to run the activation in a separate kernel." },
     #[cfg(all(windows, target_arch = "aarch64"))]
     Opt { flag: "n1x-fp4l-image", env: "", ty: Ty::Choice(&["auto", "ptx", "cubin"]), def: "auto", cat: Cat::Load, scope: Scope::Local, vis: Vis::Adv,
           help: "FP4-Local GPU module on native Windows ARM64. auto uses the embedded sm_121a cubin when available and falls back to PTX on a load error. ptx forces driver JIT. cubin requires an sm_121a-capable device and a build with the n1x-cubin feature." },

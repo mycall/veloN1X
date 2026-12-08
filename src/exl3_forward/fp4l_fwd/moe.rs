@@ -183,7 +183,10 @@ pub(crate) fn moe_experts_prefill(l: &Launcher, psc: &mut PrefillScratch, fx: &F
     let fused = {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         h == 2560 && mi == 640 && !e2m1_int() && groups.iter().all(|g| matches!(g.0, 1 | 2 | 4 | 8))
-            && *ENABLED.get_or_init(|| crate::opts::on(crate::opt!("n1x-fuse-expert-gate")))
+            && *ENABLED.get_or_init(|| {
+                let gate = crate::opt!("n1x-fuse-expert-gate");
+                crate::opts::is_on_value(crate::opts::get(gate).as_deref().unwrap_or(gate.def().def))
+            })
     };
     #[cfg(not(all(windows, target_arch = "aarch64")))]
     let fused = false;
