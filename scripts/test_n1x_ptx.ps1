@@ -31,6 +31,8 @@ $nativeEntries = @{
     xf_nv4_gu_silu   = (@($ptr) * 10 + @($int32) * 2) -join ', '
     xf_nv4_gu_silu_tc = (@($ptr) * 10 + @($int32) * 2) -join ', '
     xf_nv4_decode_gu_silu = (@($ptr) * 7 + @($int32) * 3) -join ', '
+    xf_nv4_decode_gu_mask = (@($ptr) * 7 + @($int32) * 3 + @($ptr) * 2) -join ', '
+    xf_nv4_down_mask = (@($ptr) * 8 + @($int32) * 3) -join ', '
 }
 $count = 0
 foreach ($module in $modules) {

@@ -161,15 +161,26 @@ xf_route_scatter(const int* __restrict__ ids, int* __restrict__ cand, const int*
 // Decode/verify uses the union of experts across M (1..16) rows. Two warps
 // compute 32 gate columns; two compute the matching up columns. Each warp
 // runs the original projection, including its two-block weight prefetch.
-extern "C" __global__ void __launch_bounds__(128)
-xf_nv4_decode_gu_silu(const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
+template<bool MASKED>
+__device__ __forceinline__ void xf_decode_gu(const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
                       const float* __restrict__ GS, const __half* __restrict__ X,
                       __half* __restrict__ din, const int* __restrict__ idxmap,
-                      const int* __restrict__ esel, int M, int K, int mi) {
-    XF_PDL_ENTRY();
+                      const int* __restrict__ esel, int M, int K, int mi,
+                      const int* ids, unsigned* masks) {
     const int slot = blockIdx.y;
     if (slot >= *esel) return;
     const int e = idxmap[slot], warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    // One warp per active expert records its selected token rows for down.
+    // The ordinary launch dependency publishes this mask with din.
+    if (MASKED && blockIdx.x == 0 && warp == 0) {
+        bool selected = false;
+        if (lane < M) {
+            #pragma unroll
+            for (int j = 0; j < 10; ++j) selected |= ids[lane * 10 + j] == e;
+        }
+        const unsigned mask = __ballot_sync(0xffffffffu, selected);
+        if (lane == 0) masks[slot] = mask;
+    }
     const int tile = blockIdx.x * 2 + (warp & 1), projection = warp >> 1;
     float acc[2][4] = {};
     xf_nv4_moe_project<true>(W, S, X, e, tile + projection * (mi / 16), M, K, 2 * mi, acc);
@@ -205,6 +216,29 @@ xf_nv4_decode_gu_silu(const uint8_t* __restrict__ W, const uint8_t* __restrict__
                                   (g.y / (1.f + __expf(-g.y))) * u.y);
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+xf_nv4_decode_gu_silu(const uint8_t* W, const uint8_t* S, const float* GS, const __half* X,
+                      __half* din, const int* idxmap, const int* esel, int M, int K, int mi) {
+    XF_PDL_ENTRY();
+    xf_decode_gu<false>(W, S, GS, X, din, idxmap, esel, M, K, mi, nullptr, nullptr);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+xf_nv4_decode_gu_mask(const uint8_t* W, const uint8_t* S, const float* GS, const __half* X,
+                      __half* din, const int* idxmap, const int* esel, int M, int K, int mi,
+                      const int* ids, unsigned* masks) {
+    XF_PDL_ENTRY();
+    xf_decode_gu<true>(W, S, GS, X, din, idxmap, esel, M, K, mi, ids, masks);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+xf_nv4_down_mask(const uint8_t* W, const uint8_t* S, const float* GS, const __half* din,
+                 __half* yd, const int* idxmap, const int* esel, const unsigned* masks,
+                 int M, int K, int N) {
+    XF_PDL_ENTRY();
+    xf_nv4_moe_body<true, true>(W, S, GS, din, (long long)M * K, yd, idxmap, esel, M, K, N, N, masks);
 }
 
 // Each warp owns the same 16 columns in the gate and the up projection.

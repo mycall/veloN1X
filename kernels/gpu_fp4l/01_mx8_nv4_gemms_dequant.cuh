@@ -650,11 +650,12 @@ __device__ __forceinline__ void xf_nv4_moe_project(
     }
 }
 
-template <bool CVT>
+template <bool CVT, bool MASKED = false>
 __device__ __forceinline__ void xf_nv4_moe_body(
         const uint8_t* __restrict__ W, const uint8_t* __restrict__ S, const float* __restrict__ GS,
         const __half* __restrict__ X, long long x_slot_stride, __half* __restrict__ Y,
-        const int* __restrict__ idxmap, const int* __restrict__ esel, int M, int K, int N, int nsplit) {
+        const int* __restrict__ idxmap, const int* __restrict__ esel, int M, int K, int N, int nsplit,
+        const unsigned* row_masks = nullptr) {
     const int slot = blockIdx.y;
     if (slot >= *esel) return;
     const int e = idxmap[slot], tile = blockIdx.x * 4 + (threadIdx.x >> 5), n0w = tile * 16;
@@ -664,11 +665,12 @@ __device__ __forceinline__ void xf_nv4_moe_body(
     const float gs = (nsplit == N) ? GS[3 * e + 2] : GS[3 * e + (n0w >= nsplit ? 1 : 0)];
     __half* Ys = Y + (size_t)slot * M * N;
     const int t0 = gid, t1 = gid + 8;
+    const unsigned mask = MASKED ? row_masks[slot] : ~0u;
     #pragma unroll
     for (int h = 0; h < 2; ++h) {
         const int n = n0w + 8 * h + 2 * tig;
-        if (t0 < M) *reinterpret_cast<__half2*>(&Ys[(size_t)t0 * N + n]) = __floats2half2_rn(acc[h][0] * gs, acc[h][1] * gs);
-        if (t1 < M) *reinterpret_cast<__half2*>(&Ys[(size_t)t1 * N + n]) = __floats2half2_rn(acc[h][2] * gs, acc[h][3] * gs);
+        if (t0 < M && (mask & (1u << t0))) *reinterpret_cast<__half2*>(&Ys[(size_t)t0 * N + n]) = __floats2half2_rn(acc[h][0] * gs, acc[h][1] * gs);
+        if (t1 < M && (mask & (1u << t1))) *reinterpret_cast<__half2*>(&Ys[(size_t)t1 * N + n]) = __floats2half2_rn(acc[h][2] * gs, acc[h][3] * gs);
     }
 }
 extern "C" __global__ __launch_bounds__(128) void xf_nv4_moe(

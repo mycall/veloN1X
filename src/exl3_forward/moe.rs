@@ -492,7 +492,7 @@ impl FwdModel {
         if let Some(fx) = fx_moe {
             // Each row routes to topk experts. The scratch also serves wider graph shapes.
             let slots = (m * topk).min(ne).min(sc.idxmap.len());
-            fp4l_fwd::moe_experts_decode(l, sc, fx, h, mi, m, slots)?;
+            fp4l_fwd::moe_experts_decode(l, sc, fx, h, mi, m, slots, topk == 10 && moe.ep.is_none() && self.tp.is_none())?;
         }
         let (wp20, rung1_sel) = if fx_moe.is_some() { (None, false) }
                                 else { self.wp20_select(l, sc, m, emax as usize, moe_coop, moe.bits) };

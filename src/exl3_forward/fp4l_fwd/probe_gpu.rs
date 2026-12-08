@@ -15,6 +15,8 @@ mod split_k;
 mod index_keys;
 #[cfg(all(windows, target_arch = "aarch64"))]
 mod decode_gu;
+#[cfg(all(windows, target_arch = "aarch64"))]
+mod masked_down;
 
 // ================================================================================================
 // --probe-fp4l-gpu: the FIRST GPU check of the FP4L kernels (PLAN/FP4L_GPU_RUNBOOK.md rung 1).
@@ -611,6 +613,8 @@ pub fn probe_gpu(dir: &str) -> Result<()> {
         let fx = fx_experts(&dev, &fp, "model.language_model.layers.0.mlp", &local, h, mi)?;
         #[cfg(all(windows, target_arch = "aarch64"))]
         decode_gu::check(&dev, &l, &fx)?;
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        masked_down::check(&dev, &l, &fx)?;
         let picks: Vec<usize> = vec![0, 7, 255, 511, 100, 300, 42, 9, 77, 400];
         let hosts: Vec<(crate::fp4l::pack::Nv4Host, crate::fp4l::pack::Nv4Host, crate::fp4l::pack::Nv4Host)> = picks.iter().map(|&e| -> Result<_> {
             let p = format!("model.language_model.layers.0.mlp.experts.{e}");
