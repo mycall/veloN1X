@@ -44,19 +44,36 @@ pub(super) fn nv4_tiles_fn(mt: usize) -> (&'static str, usize) {
     }
 }
 
-/// Decode / verify (m <= 16) routed experts after the trunk's routing: gate|up -> sc.ygu
-/// ([slot][m][2*mi]), silu(g)*u -> sc.din (xq_moe_gate_mul), down -> sc.yd ([slot][m][h]); the
-/// trunk's shared expert and combine follow unchanged.
+/// Decode / verify (m <= 16) routed experts. Each active expert computes every
+/// row. Gate/up and SiLU produce sc.din [slot][m][mi], then down writes sc.yd.
 pub(crate) fn moe_experts_decode(l: &Launcher, sc: &mut Scratch, fx: &FxMoe, h: usize, mi: usize, m: usize, emax: usize) -> Result<()> {
     anyhow::ensure!((1..=16).contains(&m) && h % 128 == 0 && mi % 128 == 0,
                     "FP4L MoE decode: m {m}, h {h}, mi {mi} outside the xf_nv4_moe contract");
     crate::metrics::fp4l_moe(m);
     let f = nv4_moe_fn();
-    xflaunch!(l, f, (((2 * mi) / 64) as u32, emax as u32, 1), (128, 1, 1), 0,
-              (&fx.gu_w, &fx.gu_s, &fx.gs, &sc.x, 0i64, &mut sc.ygu, &sc.idxmap, &sc.esel,
-               m as i32, h as i32, (2 * mi) as i32, mi as i32))?;
-    xqlaunch!(l, "xq_moe_gate_mul", ((emax * m * mi).div_ceil(256) as u32, 1, 1), (256, 1, 1), 0,
-              (&mut sc.din, &sc.ygu, (m * mi) as i64, &sc.esel))?;
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    let fused = {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        h == 2560 && mi == 640 && !e2m1_int() && *ENABLED.get_or_init(|| {
+            let option = crate::opt!("n1x-fuse-expert-decode");
+            crate::opts::is_on_value(crate::opts::get(option).as_deref().unwrap_or(option.def().def))
+        })
+    };
+    #[cfg(not(all(windows, target_arch = "aarch64")))]
+    let fused = false;
+    if fused {
+        static ANNOUNCE: std::sync::Once = std::sync::Once::new();
+        ANNOUNCE.call_once(|| crate::reprintln!("[N1X] decode dispatched xf_nv4_decode_gu_silu for NVFP4 gate/up and SiLU"));
+        xflaunch!(l, "xf_nv4_decode_gu_silu", ((mi / 32) as u32, emax as u32, 1), (128, 1, 1), 0,
+                  (&fx.gu_w, &fx.gu_s, &fx.gs, &sc.x, &mut sc.din, &sc.idxmap, &sc.esel,
+                   m as i32, h as i32, mi as i32))?;
+    } else {
+        xflaunch!(l, f, (((2 * mi) / 64) as u32, emax as u32, 1), (128, 1, 1), 0,
+                  (&fx.gu_w, &fx.gu_s, &fx.gs, &sc.x, 0i64, &mut sc.ygu, &sc.idxmap, &sc.esel,
+                   m as i32, h as i32, (2 * mi) as i32, mi as i32))?;
+        xqlaunch!(l, "xq_moe_gate_mul", ((emax * m * mi).div_ceil(256) as u32, 1, 1), (256, 1, 1), 0,
+                  (&mut sc.din, &sc.ygu, (m * mi) as i64, &sc.esel))?;
+    }
     xflaunch!(l, f, ((h / 64) as u32, emax as u32, 1), (128, 1, 1), 0,
               (&fx.dn_w, &fx.dn_s, &fx.gs, &sc.din, (m * mi) as i64, &mut sc.yd, &sc.idxmap, &sc.esel,
                m as i32, mi as i32, h as i32, h as i32))

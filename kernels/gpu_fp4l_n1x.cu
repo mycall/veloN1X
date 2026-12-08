@@ -121,6 +121,55 @@ xf_route_scatter(const int* __restrict__ ids, int* __restrict__ cand, const int*
     cand[i] = dst;
 }
 
+// Decode/verify uses the union of experts across M (1..16) rows. Two warps
+// compute 32 gate columns; two compute the matching up columns. Each warp
+// runs the original projection, including its two-block weight prefetch.
+extern "C" __global__ void __launch_bounds__(128)
+xf_nv4_decode_gu_silu(const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
+                      const float* __restrict__ GS, const __half* __restrict__ X,
+                      __half* __restrict__ din, const int* __restrict__ idxmap,
+                      const int* __restrict__ esel, int M, int K, int mi) {
+    XF_PDL_ENTRY();
+    const int slot = blockIdx.y;
+    if (slot >= *esel) return;
+    const int e = idxmap[slot], warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int tile = blockIdx.x * 2 + (warp & 1), projection = warp >> 1;
+    float acc[2][4] = {};
+    xf_nv4_moe_project<true>(W, S, X, e, tile + projection * (mi / 16), M, K, 2 * mi, acc);
+
+    // Index shared up pairs by their producing lane; the gate warp reads
+    // the same lane and column, without changing the FP16 rounding points.
+    __shared__ __half2 up[2][2][64];
+    const float scale = GS[3 * e + projection];
+    const int pair = threadIdx.x & 63, row0 = lane >> 2;
+    if (projection) {
+        #pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            if (row0 + 8 * t >= M) continue;
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                up[t][h][pair] = __floats2half2_rn(acc[h][2 * t] * scale, acc[h][2 * t + 1] * scale);
+            }
+        }
+    }
+    __syncthreads();
+    if (projection) return;
+    #pragma unroll
+    for (int t = 0; t < 2; ++t) {
+        const int row = row0 + 8 * t;
+        if (row >= M) continue;
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int col = tile * 16 + h * 8 + 2 * (lane & 3);
+            const float2 g = __half22float2(__floats2half2_rn(acc[h][2 * t] * scale, acc[h][2 * t + 1] * scale));
+            const float2 u = __half22float2(up[t][h][pair]);
+            *reinterpret_cast<__half2*>(din + ((size_t)slot * M + row) * mi + col) =
+                __floats2half2_rn((g.x / (1.f + __expf(-g.x))) * u.x,
+                                  (g.y / (1.f + __expf(-g.y))) * u.y);
+        }
+    }
+}
+
 // Each warp owns the same 16 columns in the gate and the up projection.
 // Both products reuse the gathered activation fragments and retain the
 // upstream per-64-K accumulation sequence. The only global output is din.

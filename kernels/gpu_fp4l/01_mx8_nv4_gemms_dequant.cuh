@@ -608,30 +608,18 @@ __device__ __forceinline__ void xf_nv4_step(float acc[2][4], const uint32_t n0x,
 // U = 4 128-k blocks of weights in flight per warp (36 registers); activations are L1-resident.
 // ------------------------------------------------------------------------------------------------
 template <bool CVT>
-__device__ __forceinline__ void xf_nv4_moe_body(
-        const uint8_t* __restrict__ W, const uint8_t* __restrict__ S, const float* __restrict__ GS,
-        const __half* __restrict__ X, long long x_slot_stride, __half* __restrict__ Y,
-        const int* __restrict__ idxmap, const int* __restrict__ esel, int M, int K, int N, int nsplit) {
+__device__ __forceinline__ void xf_nv4_moe_project(
+        const uint8_t* __restrict__ W, const uint8_t* __restrict__ S, const __half* __restrict__ Xs,
+        int e, int tile, int M, int K, int N, float (&acc)[2][4]) {
     constexpr int U = 2;
-    const int slot = blockIdx.y;
-    if (slot >= *esel) return;
-    const int e = idxmap[slot];
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
-    const int tile = blockIdx.x * 4 + warp;
-    const int n0w = tile * 16;
+    const int lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
     const int KB = K >> 7;
     const uint8_t* wt = W + (size_t)e * N * (K >> 1) + (size_t)tile * KB * 1024 + lane * 16;
     const uint8_t* st = S + (size_t)e * N * (K >> 4) + (size_t)tile * KB * 128 + lane * 4;
-    const __half* Xs = X + (size_t)slot * x_slot_stride;
     const bool m_le8 = (M <= 8);
     const int ta = min(gid, M - 1), tb = min(gid + 8, M - 1);
     const __half* xa = Xs + (size_t)ta * K + 16 * tig;
     const __half* xb = Xs + (size_t)tb * K + 16 * tig;
-    float acc[2][4];
-    #pragma unroll
-    for (int h = 0; h < 2; ++h)
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) acc[h][r] = 0.f;
     for (int b = 0; b < KB; b += U) {
         uint4 w0[U], w1[U];
         uint32_t sc[U];
@@ -660,6 +648,19 @@ __device__ __forceinline__ void xf_nv4_moe_body(
             }
         }
     }
+}
+
+template <bool CVT>
+__device__ __forceinline__ void xf_nv4_moe_body(
+        const uint8_t* __restrict__ W, const uint8_t* __restrict__ S, const float* __restrict__ GS,
+        const __half* __restrict__ X, long long x_slot_stride, __half* __restrict__ Y,
+        const int* __restrict__ idxmap, const int* __restrict__ esel, int M, int K, int N, int nsplit) {
+    const int slot = blockIdx.y;
+    if (slot >= *esel) return;
+    const int e = idxmap[slot], tile = blockIdx.x * 4 + (threadIdx.x >> 5), n0w = tile * 16;
+    const int lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
+    float acc[2][4] = {};
+    xf_nv4_moe_project<CVT>(W, S, X + (size_t)slot * x_slot_stride, e, tile, M, K, N, acc);
     const float gs = (nsplit == N) ? GS[3 * e + 2] : GS[3 * e + (n0w >= nsplit ? 1 : 0)];
     __half* Ys = Y + (size_t)slot * M * N;
     const int t0 = gid, t1 = gid + 8;
