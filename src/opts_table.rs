@@ -308,6 +308,12 @@ pub const REG: &[Opt] = &[
           help: "DSV4 graph upload" },
     Opt { flag: "fp4l-e2m1", env: "", ty: Ty::Choice(&["cvt", "int"]), def: "cvt", cat: Cat::Exl3, scope: Scope::Spmd, vis: Vis::Adv,
           help: "FP4-Local packs: the E2M1 decode inside the NVFP4 expert kernels — cvt (the SM12x cvt.rn.f16x2.e2m1x2, default) or int (the exact integer twin; A/B and fallback). Both produce the same f16 bits. Rides TpConfig" },
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    Opt { flag: "n1x-fuse-expert-gate", env: "", ty: Ty::Bool, def: "off", cat: Cat::Exl3, scope: Scope::Local, vis: Vis::Adv,
+          help: "N1X FP4-Local prefill: fuse the 2560x640 NVFP4 gate and up projections with SiLU. Requires native E2M1 conversion; experimental, default off" },
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    Opt { flag: "n1x-fp4l-image", env: "", ty: Ty::Choice(&["auto", "ptx", "cubin"]), def: "auto", cat: Cat::Load, scope: Scope::Local, vis: Vis::Adv,
+          help: "FP4-Local GPU module on native Windows ARM64. auto uses the embedded sm_121a cubin when available and falls back to PTX on a load error. ptx forces driver JIT. cubin requires an sm_121a-capable device and a build with the n1x-cubin feature." },
     Opt { flag: "fp4l-mtp-sidecar", env: "", ty: Ty::Choice(&["auto", "off"]), def: "auto", cat: Cat::Spec, scope: Scope::Spmd, vis: Vis::Adv,
           help: "FP4-Local packs: the HermiHg-style EXL3 MTP-head sidecar is used automatically when the pack ships one: auto (default) = the mtp-*.safetensors file in the model directory, if any (with several, the lexicographically last; under TP the head ships it to every node), whose DENSE MTP linears (fc_embedding / fc_hidden, attention q/k/v/o, the indexer projection, the shared expert; integer K = 2..8) replace the pack's own for the draft passes; the routed experts, norms, mixers and router stay the pack's. off = ignore a sidecar the directory has (the pack's own MTP head; for A/B checks). Draft-only: the verify scores with the FP4-Local trunk, so served output is unchanged; acceptance and draft cost move. Owner 2026-11-01: no external-path form (the pack decides)" },
     Opt { flag: "fp4l-mtp-prec", env: "", ty: Ty::Choice(&["mxfp8", "bf16"]), def: "mxfp8", cat: Cat::Spec, scope: Scope::Spmd, vis: Vis::Adv,

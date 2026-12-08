@@ -2,13 +2,15 @@
 param(
     [string] $ModelDir = (Join-Path $env:USERPROFILE 'models\Qwen3.8-Flash-Next-FP4-Local'),
     [switch] $SkipBuild,
-    [switch] $StageRuntime
+    [switch] $StageRuntime,
+    [switch] $Cubin
 )
 $ErrorActionPreference = 'Stop'
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
     if (!$SkipBuild) {
-        & "$PSScriptRoot\build_n1x.cmd"
+        if ($Cubin) { & "$PSScriptRoot\build_n1x.cmd" build cubin }
+        else { & "$PSScriptRoot\build_n1x.cmd" }
         if ($LASTEXITCODE) { throw "Native build failed ($LASTEXITCODE)" }
     }
     $release = 'target/aarch64-pc-windows-msvc/release'
@@ -20,9 +22,15 @@ try {
         [void]$reader.BaseStream.Seek($pe, 'Begin')
         if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0xaa64) { throw 'Expected an ARM64 PE executable' }
     } finally { $reader.Dispose() }
-    $ptx = Get-ChildItem "$release/build" -Recurse -Filter gpu_fp4l.ptx | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
-    if (!$ptx) { throw 'Build the native PTX first' }
-    & "$PSScriptRoot/test_n1x_ptx.ps1" -PtxDir $ptx.DirectoryName
+    # Feature and check builds can leave several PTX directories under release/build.
+    # Cargo's depfile identifies the one actually embedded in this executable.
+    $depfile = (Get-Item "$release/gb10_inference.d").FullName
+    $inputs = ' ' + [IO.File]::ReadAllText($depfile).Replace('\ ',' ').Replace("`r",' ').Replace("`n",' ') + ' '
+    $ptx = @(Get-ChildItem "$release/build" -Recurse -Filter gpu_fp4l.ptx | Where-Object {
+        $inputs.Contains(' ' + $_.FullName + ' ')
+    })
+    if ($ptx.Count -ne 1) { throw "Expected one embedded FP4L PTX in $depfile, found $($ptx.Count)" }
+    & "$PSScriptRoot/test_n1x_ptx.ps1" -PtxDir $ptx[0].DirectoryName
     $anyhow = Get-ChildItem $release -Recurse -Filter 'libanyhow*.rlib' | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
     if (!$anyhow) { throw 'Missing native anyhow library' }
     $shard = Get-ChildItem -LiteralPath $ModelDir -File -Recurse -Filter '*.safetensors' | Where-Object Length -ge (4GB+4096) | Select-Object -First 1
@@ -66,8 +74,11 @@ try {
             $env:PATH="$env:CUDA_PATH\bin\arm64;$env:CUDA_PATH\bin;$env:SystemRoot\System32;$env:SystemRoot"
             & $image --version
             if ($LASTEXITCODE) { throw 'The staged executable failed to start' }
-            & $image --model-dir $pack --probe-fp4l-gpu --no-update-check
-            if ($LASTEXITCODE) { throw 'The staged model probe failed' }
+            $modes = if ($Cubin) { 'cubin','ptx' } else { 'auto' }
+            foreach ($mode in $modes) {
+                & $image --model-dir $pack --probe-fp4l-gpu --no-update-check --n1x-fp4l-image $mode
+                if ($LASTEXITCODE) { throw "The staged model probe failed for FP4L image $mode" }
+            }
         } finally { $env:PATH=$previousPath; Pop-Location }
     }
 } finally { Pop-Location }

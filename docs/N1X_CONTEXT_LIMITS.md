@@ -88,6 +88,25 @@ The subsequent Windows ARM64 release build (SHA-256 `cf1367b710ed121589d29f961dc
 
 The Base pack served the same eight thinking-enabled prompts with MTP disabled. All eight answers, completion lengths and finish reasons matched the previous Base report. The server recorded six interleaved decode steps.
 
+### CUDA 13.5 GEMM and expert qualification
+
+The Windows ARM64 release tested on the 48-SM laptop with its 96 GiB carveout had executable SHA-256 `1cff2b2d91848150a5dfc0124377f38596df17ad7fa734bf48e9901847e69bd4` and kernel build ID `eda673c39e6d482e`. The staged executable passed the real-pack GPU probe separately with its offline `sm_121a` cubin and with driver-compiled PTX. The automatic loader also selected PTX and passed the probe when the cubin staging directory was unavailable.
+
+Each image matched all 550,400 FP16 values at the input to the expert down projection across four tile sizes and an additional edge-input case. The GPU also reproduced the previous MXFP8 split-K output for 96 shapes. The 48-column paired GDN kernel matched two single projections at all 16 row counts. Scaled and unit-alpha cuBLASLt calls selected the two intended packed shapes and matched every FP16 output. To reproduce the native tests for both images, run `scripts\test_n1x.ps1 -StageRuntime -Cubin -ModelDir <DotH-pack>`. [Native test runner](../scripts/test_n1x.ps1) · [Kernel and dispatch changes](RTX_SPARK_N1X_PORTING_PLAN.md#instruction-review-on-the-48-sm-n1x)
+
+With the fused gate enabled and the cubin selected, DotH answered all eight thinking-enabled questions correctly and matched all 998 previously recorded token IDs. These requests exercised 76 packed rounds and six interleaved decode steps. Four additional code, prose, long-input and multi-turn requests matched all 512 archived token IDs.
+
+The Base pack used forced PTX with fusion enabled and MTP disabled. All eight thinking-enabled answers, completion lengths and finish reasons matched the earlier Base report. The logs confirmed fused dispatch on both models.
+
+**DotH PP2048/TG128 smoke.** One active request used the Concurrent profile, four configured lanes, a 1,024-token prefill chunk, MTP and the same cubin-enabled executable. Each process first served a short warm-up on a different prompt. Both measured requests had 2,048 uncached input tokens, generated the same 128-token answer and recalled the key. The table gives engine throughput and client wall time from the pair run after compilation finished, with fusion on first. An initial pair in reverse order overlapped a compiler process and also showed lower prefill throughput with fusion.
+
+| Expert gate | Prefill (tok/s) | Decode (tok/s) | Client wall time (s) |
+|---|---:|---:|---:|
+| Existing path (default) | 1,395.4 | 32.39 | 5.426 |
+| Fused gate/up and SiLU | 1,260.4 | 32.93 | 5.519 |
+
+Fusion lowered prefill throughput by 9.7% in the clean pair, so the existing path remains the default. Fusion affects prefill. A single completion per mode does not establish a decode speed difference. To reproduce the request, launch DotH with `-Profile Concurrent -Fp4lImage cubin`, then run `pwsh -File scripts/bench_n1x.ps1 -Port 9000 -Suite ContextLimit -Clients 1 -ContextTokens 2208 -FirstBook 0 -OutputDirectory target/smoke-off`. Restart with `-FuseExpertGate` and a fresh output directory for the second measurement. [Workload and timing fields](../scripts/bench_n1x.ps1)
+
 ### Previous native release trials
 
 The local test adapter was the 48-SM `10DE:2E03` RTX Spark N1X running Windows build 28000 and NVIDIA driver 621.47. Both native release-profile binaries report v0.8.3 and kernel build `3a4cc17a1be80264`.

@@ -6,6 +6,8 @@ param(
     [ValidateSet('Smoke','Benchmark','Concurrent')] [string] $Profile = 'Smoke',
     [switch] $DisableMtp,
     [switch] $DumpTokens,
+    [switch] $FuseExpertGate,
+    [ValidateSet('auto','ptx','cubin')] [string] $Fp4lImage = 'auto',
     [ValidateSet('Serve', 'Probe', 'Preflight')] [string] $Mode = 'Serve'
 )
 $ErrorActionPreference = 'Stop'
@@ -41,6 +43,8 @@ $priorSize = $env:CUDA_CACHE_MAXSIZE
 try {
     $env:PATH = "$(Join-Path $env:CUDA_PATH 'bin\arm64');$(Join-Path $env:CUDA_PATH 'bin');$priorPath"
     $params = @('--model-dir',$pack,'--no-update-check')
+    if ($Fp4lImage -ne 'auto') { $params += @('--n1x-fp4l-image',$Fp4lImage) }
+    if ($FuseExpertGate) { $params += @('--n1x-fuse-expert-gate','on') }
     if ($Mode -eq 'Probe') {
         $params += '--probe-fp4l-gpu'
     } else {

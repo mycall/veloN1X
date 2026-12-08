@@ -42,6 +42,8 @@ pub static GPU_VISION: &str = include_str!(concat!(env!("VELO_PTX_DIR"), "/gpu_v
 /// `gpu_fp4l.cu` (sm_121a): FP4L weight kernels (MXFP8 / f16 / NVFP4 experts) for the EXL3 trunk,
 /// loaded only for an nvidia/Qwen3.8-Flash-Next-FP4-Local pack (src/exl3_forward/fp4l_fwd.rs).
 pub static GPU_FP4L: &str = include_str!(concat!(env!("VELO_PTX_DIR"), "/gpu_fp4l.ptx"));
+#[cfg(all(windows, target_arch = "aarch64", feature = "n1x-cubin"))]
+pub static GPU_FP4L_CUBIN: &[u8] = include_bytes!(concat!(env!("VELO_PTX_DIR"), "/gpu_fp4l.sm121a.cubin"));
 /// `gpu_inkling2.cu` (sm_121a): the Inkling-2 family kernels (src/inkling2/gpu/).
 pub static GPU_INKLING2: &str = include_str!(concat!(env!("VELO_PTX_DIR"), "/gpu_inkling2.ptx"));
 /// `mxfp4_bench.cu` (sm_121a): standalone OMMA microbench (probe-only, lazy).

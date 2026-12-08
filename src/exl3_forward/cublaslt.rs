@@ -104,16 +104,24 @@ pub(super) static LT_FAMILIES: std::sync::Mutex<Option<(Vec<(usize, usize, bool,
 /// (the brief's "heuristics first"; the winning algo is pinned by the cache).
 pub(super) fn exl3_lt_matmul(l: &Launcher, a: u64, b: u64, c: u64,
                   k: usize, n: usize, m: usize, ta: bool, ltws: u64, ltws_len: usize) -> Result<()> {
+    exl3_lt_matmul_alpha(l, a, b, c, k, n, m, ta, ltws, ltws_len, 1.0)
+}
+
+/// FP4L passes its exact power-of-two output scale here. Alpha scales the FP32
+/// result before the FP16 store and does not affect the heuristic plan.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn exl3_lt_matmul_alpha(l: &Launcher, a: u64, b: u64, c: u64,
+                  k: usize, n: usize, m: usize, ta: bool, ltws: u64, ltws_len: usize, alpha: f32) -> Result<()> {
     if let Some(segs) = lt_seg_split(m) {
         // PACKPF: one call per packed prompt at that prompt's own row count (row-offset B / C)
         let mut r0 = 0usize;
         for mi in segs {
-            exl3_lt_matmul_one(l, a, b + (r0 * k * 2) as u64, c + (r0 * n * 2) as u64, k, n, mi, ta, ltws, ltws_len)?;
+            exl3_lt_matmul_one(l, a, b + (r0 * k * 2) as u64, c + (r0 * n * 2) as u64, k, n, mi, ta, ltws, ltws_len, alpha)?;
             r0 += mi;
         }
         return Ok(());
     }
-    exl3_lt_matmul_one(l, a, b, c, k, n, m, ta, ltws, ltws_len)
+    exl3_lt_matmul_one(l, a, b, c, k, n, m, ta, ltws, ltws_len, alpha)
 }
 
 // PACKPF (idea and first implementation: GitHub andersc, veloGB10 fork, PACK-PF): inside a packed
@@ -142,44 +150,10 @@ fn lt_seg_split(m: usize) -> Option<Vec<usize>> {
 pub(super) fn lt_segs_active() -> bool { LT_SEGS.with(|v| v.borrow().len() > 1) }
 
 fn exl3_lt_matmul_one(l: &Launcher, a: u64, b: u64, c: u64,
-                      k: usize, n: usize, m: usize, ta: bool, ltws: u64, ltws_len: usize) -> Result<()> {
+                      k: usize, n: usize, m: usize, ta: bool, ltws: u64, ltws_len: usize, alpha: f32) -> Result<()> {
     if LT_REC_ON.load(std::sync::atomic::Ordering::Relaxed) {
         let mut rec = LT_REC.lock().unwrap();
         if !rec.contains(&(k, n, m, ta, ltws_len)) { rec.push((k, n, m, ta, ltws_len)); }
-    }
-    let handle = lt_handle();
-    let mut map = lt_plans().lock().unwrap();
-    let plan = map.entry((k, n, m, ta as u8)).or_insert_with(|| {
-        lt_plan_build(handle, k, n, m, ta, ltws_len).unwrap_or_else(|s| panic!("{s}"))
-    });
-    let alpha: f32 = 1.0;
-    let beta: f32 = 0.0;
-    let r = unsafe {
-        lt::matmul(handle, plan.desc,
-            &alpha as *const _ as *const core::ffi::c_void,
-            &beta as *const _ as *const core::ffi::c_void,
-            a as *const core::ffi::c_void, plan.a_layout,
-            b as *const core::ffi::c_void, plan.b_layout,
-            c as *mut core::ffi::c_void, plan.c_layout,
-            c as *mut core::ffi::c_void, plan.c_layout,
-            &plan.algo, ltws as *mut core::ffi::c_void, ltws_len,
-            l.stream.stream as usize as ltsys::cudaStream_t)
-    };
-    r.with_context(|| format!("cublasLt matmul k={k} n={n} m={m}"))
-}
-
-/// FP4L: exl3_lt_matmul with a caller alpha (the exact power-of-two output scale of a pre-scaled f16
-/// weight). Same plan cache, same layouts; alpha only scales the fp32 result before the f16 store.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn exl3_lt_matmul_alpha(l: &Launcher, a: u64, b: u64, c: u64,
-                        k: usize, n: usize, m: usize, ta: bool, ltws: u64, ltws_len: usize, alpha: f32) -> Result<()> {
-    if let Some(segs) = lt_seg_split(m) {
-        let mut r0 = 0usize;
-        for mi in segs {
-            exl3_lt_matmul_alpha(l, a, b + (r0 * k * 2) as u64, c + (r0 * n * 2) as u64, k, n, mi, ta, ltws, ltws_len, alpha)?;
-            r0 += mi;
-        }
-        return Ok(());
     }
     let handle = lt_handle();
     let mut map = lt_plans().lock().unwrap();

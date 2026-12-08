@@ -59,9 +59,14 @@ tokio = { version = "1", features = ["full", "test-util"] }
 
 [build-dependencies]
 cc = "1.0"
+sha2 = "0.10"
+
+[target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies]
+tempfile = { version = "3", optional = true }
 
 [features]
 default = []
+n1x-cubin = ["dep:tempfile"]
 
 # Fast incremental dev/test profile (opt-level=2 + incremental + 64 CGUs); keep `--release` for final deploy/bench.
 [profile.fast]

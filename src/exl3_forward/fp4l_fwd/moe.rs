@@ -179,7 +179,21 @@ pub(crate) fn moe_experts_prefill(l: &Launcher, psc: &mut PrefillScratch, fx: &F
                     "FP4L prefill MoE: h {h} / mi {mi} outside the xf_nv4_tiles contract");
     crate::metrics::fp4l_moe(17);
     let kn = |k: usize, n: usize| (k | (n << 16)) as i32;
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    let fused = {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        h == 2560 && mi == 640 && !e2m1_int() && groups.iter().all(|g| matches!(g.0, 1 | 2 | 4 | 8))
+            && *ENABLED.get_or_init(|| crate::opts::on(crate::opt!("n1x-fuse-expert-gate")))
+    };
+    #[cfg(not(all(windows, target_arch = "aarch64")))]
+    let fused = false;
     for &(gmt, tp, np, cap) in groups {
+        if fused {
+            xflaunch!(l, "xf_nv4_gu_silu", ((mi / 64) as u32, cap, 1), (128, 1, 1), 0,
+                      (&fx.gu_w, &fx.gu_s, &fx.gs, &psc.x, &psc.row_tok, &mut psc.din, tp, np,
+                       &psc.offs_row, &psc.cnt, h as i32, (mi | (gmt << 16)) as i32))?;
+            continue;
+        }
         let (f, kmt) = nv4_tiles_fn(gmt);
         anyhow::ensure!(gmt % kmt == 0, "FP4L prefill MoE: tile list mt {gmt} not a multiple of the kernel MT {kmt}");
         let f = nv4_tc_fn(gmt).unwrap_or(f);
@@ -187,8 +201,13 @@ pub(crate) fn moe_experts_prefill(l: &Launcher, psc: &mut PrefillScratch, fx: &F
                   (&fx.gu_w, &fx.gu_s, &fx.gs, &psc.x, &psc.row_tok, &mut psc.ygu, tp, np,
                    &psc.offs_row, &psc.cnt, kn(h, 2 * mi), (mi | (gmt << 16)) as i32))?;
     }
-    xqlaunch!(l, "xq_moe_gate_mul", (((r * mi) as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
-              (&mut psc.din, &psc.ygu, mi as i64, &psc.moerows))?;
+    if fused {
+        static ANNOUNCE: std::sync::Once = std::sync::Once::new();
+        ANNOUNCE.call_once(|| eprintln!("[N1X] prefill dispatched xf_nv4_gu_silu for NVFP4 gate/up and SiLU"));
+    } else {
+        xqlaunch!(l, "xq_moe_gate_mul", (((r * mi) as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
+                  (&mut psc.din, &psc.ygu, mi as i64, &psc.moerows))?;
+    }
     for &(gmt, tp, np, cap) in groups {
         let (f, _) = nv4_tiles_fn(gmt);
         let f = nv4_tc_fn(gmt).unwrap_or(f);

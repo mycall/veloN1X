@@ -89,7 +89,7 @@
                     let rest = text[at..].trim_start();
                     // A PTX embed names a build-generated directory and a literal module filename.
                     // Resolve that spelling to the same manifest key used for a relative embed.
-                    let generated = if src == "src/ptx_embed.rs" && mac == "include_str!(" {
+                    let generated = if src == "src/ptx_embed.rs" && matches!(mac, "include_str!(" | "include_bytes!(") {
                         rest.strip_prefix(r#"concat!(env!("VELO_PTX_DIR"), "/"#)
                             .and_then(|r| r.split_once(r#""))"#))
                             .map(|(name, _)| format!("\"ptx/{name}\""))
@@ -106,6 +106,12 @@
                     }
                     let target = parts.join("/");
                     seen += 1;
+                    // Optional binary include is outside this build in the PTX-only configuration.
+                    if !cfg!(all(windows, target_arch = "aarch64", feature = "n1x-cubin"))
+                        && src == "src/ptx_embed.rs" && mac == "include_bytes!("
+                        && target == "src/ptx/gpu_fp4l.sm121a.cubin" {
+                        continue;
+                    }
                     // The one stated exception: a TEST fixture included from inside `#[cfg(test)]` is not an
                     // input of the engine binary, so it is in no stamp (a stamp that hashed it "when present"
                     // gave one tree two tokens). The exception is narrow: this exact (file, target) pair, and

@@ -2099,7 +2099,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
         // FP4L: the precision context + ONE boot line naming every lever's resolved value (the A/B the owner
         // decides the defaults from reads it; /metrics velogb10_fp4l_precision carries the same values)
         let fxc = if fxp.is_some() {
-            let hc_cap = if fx_plain && cfg.hc_lowrank > 0 { fp4l_fwd::xf_co_residency("xf_hc_fuse_b32") } else { 0 };
+            let hc_cap = if fx_plain && cfg.hc_lowrank > 0 { fp4l_fwd::xf_co_residency(&dev, "xf_hc_fuse_b32") } else { 0 };
             let kv = kv_fmt_name(kv_fmt);
             crate::rprintln!("[fp4l] precision levers: --fp4l-plain {} | --fp4l-norms {} | --fp4l-lm-head {} | --fp4l-draft-head {} | \
                               --fp4l-prefill-dense {} | --kv-cache {kv}{} (defaults = the full-precision ends, provisional until the A/B; \

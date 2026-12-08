@@ -5,6 +5,10 @@ use super::*;
 
 #[cfg(all(windows, target_arch = "aarch64"))]
 mod routing;
+#[cfg(all(windows, target_arch = "aarch64"))]
+mod lt_warmup;
+#[cfg(all(windows, target_arch = "aarch64"))]
+mod split_k;
 
 // ================================================================================================
 // --probe-fp4l-gpu: the FIRST GPU check of the FP4L kernels (PLAN/FP4L_GPU_RUNBOOK.md rung 1).
@@ -115,7 +119,7 @@ fn probe_twins(dev: &Arc<CudaDevice>, l: &Launcher, fp: &Fp4lPack, seed: &mut u6
     let dp = |p: &cudarc::driver::sys::CUdeviceptr| *p as u64;
     // the served mixer's B32 copies of the same weights (xf_hc_fuse_b32)
     let (dnb32, upb32) = (dev.htod_sync_copy(&bf16_frag(&dn_bf, lr, rw))?, dev.htod_sync_copy(&bf16_frag(&up_bf, rw, lr))?);
-    let hcf_cap = xf_co_residency("xf_hc_fuse_b32");
+    let hcf_cap = xf_co_residency(dev, "xf_hc_fuse_b32");
     let wsb = dev.alloc_zeros::<f32>(HCF_WS_PER_LR * lr)?;
     let mut hcf_fails = 0usize;
     let mut hcf_row0: Option<Vec<u16>> = None;
@@ -371,6 +375,10 @@ pub fn probe_gpu(dir: &str) -> Result<()> {
     let l = Launcher { dev: &dev, stream: &s };
     #[cfg(all(windows, target_arch = "aarch64"))]
     routing::check(&dev, &l)?;
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    lt_warmup::check(&dev, &l)?;
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    split_k::check(&dev, &l, &fp)?;
     let mut fails = 0usize;
     let mut seed = 0x5EED_F4F4u64;
 
@@ -519,8 +527,8 @@ pub fn probe_gpu(dir: &str) -> Result<()> {
         }
         let ok = bad == 0 && taken == 16;
         if !ok { fails += 1; }
-        println!("FP4L_GPU_PAIR {} {p0} | {p1} [{n}x{k}] ks {}: xf_mx8_gemm_x2 taken at {taken}/16 widths; bit-diffs vs two \
-                  xf_mx8_gemm launches over m = 1..16: {bad}", if ok { "OK" } else { "FAIL" }, q0.ks);
+        println!("FP4L_GPU_PAIR {} {p0} | {p1} [{n}x{k}] ks {}: paired GEMM taken at {taken}/16 widths; bit-diffs vs two \
+                  single GEMMs over m = 1..16: {bad}", if ok { "OK" } else { "FAIL" }, q0.ks);
     }
 
     // ---- the stored-bf16 plain GEMMs (router fp32, n-gram projections, hc mixers) vs the host; batch invariance
@@ -673,6 +681,48 @@ pub fn probe_gpu(dir: &str) -> Result<()> {
                        (h | (2 * mi) << 16) as i32, (mi | (mt << 16)) as i32))?;
             dev.synchronize()?;
             let gy = dev.dtoh_sync_copy(&y)?;
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            {
+                // Compare every value presented to the down projection, including
+                // short expert tails. One surplus tile exercises the grid guard.
+                let elements = rows * mi;
+                let mut reference = dev.alloc_zeros::<u16>(elements)?;
+                let guard = 0x7dffu16;
+                let live_rows = dev.htod_sync_copy(&[rows as i32])?;
+                let mut check = |case: &str, input: &CudaSlice<u16>, gate_up: &CudaSlice<u16>| -> Result<()> {
+                    let mut fused = dev.htod_sync_copy(&vec![guard; elements + mi])?;
+                    xqlaunch!(l, "xq_moe_gate_mul", (elements.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0,
+                              (&mut reference, gate_up, mi as i64, &live_rows))?;
+                    xflaunch!(l, "xf_nv4_gu_silu", ((mi / 64) as u32, ntl as u32 + 1, 1), (128, 1, 1), 0,
+                              (&fx.gu_w, &fx.gu_s, &fx.gs, input, &rt, &mut fused, &tld, &ntd, &offs_d, &cnt_d,
+                               h as i32, (mi | (mt << 16)) as i32))?;
+                    dev.synchronize()?;
+                    let output = dev.dtoh_sync_copy(&fused)?;
+                    let bad = count_diff(&output[..elements], &dev.dtoh_sync_copy(&reference)?);
+                    let overwritten = output[elements..].iter().filter(|&&v| v != guard).count();
+                    let ok = bad == 0 && overwritten == 0;
+                    if !ok { fails += 1; }
+                    println!("FP4L_GPU_FUSED_GU {} {case} mt={mt} {elements} down-input values, {bad} bit differences, {overwritten} guard writes",
+                             if ok { "OK" } else { "FAIL" });
+                    Ok(())
+                };
+                check("random", &xdev, &y)?;
+                if mt == 1 {
+                    // Signed zeros, tiny magnitudes near half underflow, and large
+                    // positive/negative gates exercise saturation of the sigmoid.
+                    let edge: Vec<u16> = xs.iter().enumerate().map(|(i, &bits)| match (i / h) % 3 {
+                        0 => bits & 0x8000,
+                        1 => (bits & 0x8000) | 1,
+                        _ => half::f16::from_f32(half::f16::from_bits(bits).to_f32() * 256.0).to_bits(),
+                    }).collect();
+                    let x_edge = dev.htod_sync_copy(&edge)?;
+                    let mut y_edge = dev.alloc_zeros::<u16>(rows * 2 * mi)?;
+                    xflaunch!(l, fname, (((2 * mi) / 128) as u32, ntl as u32, 1), (256, 1, 1), 0,
+                              (&fx.gu_w, &fx.gu_s, &fx.gs, &x_edge, &rt, &mut y_edge, &tld, &ntd, &offs_d, &cnt_d,
+                               (h | (2 * mi) << 16) as i32, (mi | (mt << 16)) as i32))?;
+                    check("edge", &x_edge, &y_edge)?;
+                }
+            }
             let mut worst = 0f64;
             for (j, &e) in pe.iter().enumerate() {
                 let (g, u) = &ph[j];

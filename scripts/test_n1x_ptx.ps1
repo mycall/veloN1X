@@ -21,20 +21,22 @@ $ptr = '.param .u64 .ptr .align 1 ARG'
 $int32 = '.param .u32 ARG'
 # The native FP4L additions have no entry in the upstream PTX. Check their ABI
 # with the same strict comparison as the shared entries, including pointer width.
-$nativeRoutes = @{
+$nativeEntries = @{
     xf_route_rank    = (@($ptr) * 3 + @($int32) * 2) -join ', '
     xf_route_offsets = (@($ptr) * 5 + @($int32) * 3) -join ', '
     xf_route_scatter = (@($ptr) * 6 + @($int32) * 3) -join ', '
+    xf_mx8_fixup48   = (@('.param .align 8 .b8 ARG[80]', $ptr) + @($int32) * 3) -join ', '
+    xf_nv4_gu_silu   = (@($ptr) * 10 + @($int32) * 2) -join ', '
 }
 $count = 0
 foreach ($module in $modules) {
     $expected = Get-Signatures $module.FullName
     if ($module.Name -ceq 'gpu_fp4l.ptx') {
-        foreach ($name in $nativeRoutes.Keys) {
-            if ($expected.ContainsKey($name) -and $expected[$name] -cne $nativeRoutes[$name]) {
+        foreach ($name in $nativeEntries.Keys) {
+            if ($expected.ContainsKey($name) -and $expected[$name] -cne $nativeEntries[$name]) {
                 throw "Reference ABI conflicts with native $name"
             }
-            $expected[$name] = $nativeRoutes[$name]
+            $expected[$name] = $nativeEntries[$name]
         }
     }
     $windows = Get-Signatures (Join-Path $PtxDir $module.Name)

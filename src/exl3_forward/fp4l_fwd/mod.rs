@@ -46,11 +46,15 @@ pub(super) const XF_FNS: &[&str] = &[
     "xf_dhs_screen", "xf_dhs_select", "xf_dhs_rescore", "xf_dhs_screen_m", "xf_dhs_select_m", "xf_dhs_rescore_m", "xf_tr_gemm", "xf_tr_combine", "xf_router_topk",
     "xf_mx8_gemm_x2", "xf_bf16_small",
     #[cfg(all(windows, target_arch = "aarch64"))]
+    "xf_mx8_fixup48",
+    #[cfg(all(windows, target_arch = "aarch64"))]
     "xf_route_rank",
     #[cfg(all(windows, target_arch = "aarch64"))]
     "xf_route_offsets",
     #[cfg(all(windows, target_arch = "aarch64"))]
     "xf_route_scatter",
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    "xf_nv4_gu_silu",
 ];
 
 /// Launch an entry of the gpu_fp4l module on the trunk's stream (the xqlaunch! contract minus PDL:
@@ -83,11 +87,57 @@ pub(crate) use self::weights::*;
 
 /// Load the gpu_fp4l module (idempotent) and run its KERNEL_BUILD_ID handshake.
 pub(super) fn load_module(dev: &Arc<CudaDevice>) -> Result<()> {
-    if dev.get_func(XF_MODULE, "xf_mx8_gemm").is_none() {
-        dev.load_ptx(Ptx::from_src(crate::ptx_embed::GPU_FP4L), XF_MODULE, XF_FNS)
-            .context("load gpu_fp4l module")?;
+    if dev.get_func(XF_MODULE, "xf_mx8_gemm").is_some() {
+        return crate::gpu::GpuModel::assert_kernel_build_id(dev, XF_MODULE);
     }
-    crate::gpu::GpuModel::assert_kernel_build_id(dev, XF_MODULE).context("FP4L kernel handshake (gpu_fp4l)")
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    let mode = crate::opts::choice(crate::opt!("n1x-fp4l-image"));
+    let load_ptx = || dev.load_ptx(Ptx::from_src(crate::ptx_embed::GPU_FP4L), XF_MODULE, XF_FNS)
+        .context("load gpu_fp4l PTX");
+    #[cfg(all(windows, target_arch = "aarch64", feature = "n1x-cubin"))]
+    let image = if mode == "ptx" {
+        load_ptx()?;
+        "PTX"
+    } else {
+        match load_embedded_cubin(dev) {
+            Ok(()) => "sm_121a cubin",
+            Err(err) if mode == "auto" => {
+                eprintln!("[N1X] FP4L cubin unavailable ({err:#}), loading PTX");
+                load_ptx()?;
+                "PTX"
+            }
+            Err(err) => return Err(err.context("--n1x-fp4l-image cubin")),
+        }
+    };
+    #[cfg(not(all(windows, target_arch = "aarch64", feature = "n1x-cubin")))]
+    let image = {
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        anyhow::ensure!(mode != "cubin", "--n1x-fp4l-image cubin requires a Windows ARM64 n1x-cubin build");
+        load_ptx()?;
+        "PTX"
+    };
+    crate::gpu::GpuModel::assert_kernel_build_id(dev, XF_MODULE)
+        .with_context(|| format!("FP4L {image} kernel build-ID check"))?;
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    eprintln!("[N1X] FP4L GPU image: {image} (requested {mode}, build ID {})", env!("KERNEL_BUILD_ID"));
+    Ok(())
+}
+
+#[cfg(all(windows, target_arch = "aarch64", feature = "n1x-cubin"))]
+fn load_embedded_cubin(dev: &Arc<CudaDevice>) -> Result<()> {
+    use cudarc::driver::sys::CUdevice_attribute::*;
+    use std::io::Write;
+    let major = dev.attribute(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
+    let minor = dev.attribute(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
+    anyhow::ensure!((major, minor) == (12, 1), "adapter reports CC {major}.{minor}, cubin targets sm_121a");
+    // cudarc 0.9 exposes a public file loader for binary images. Keep the verified executable
+    // self-contained and let CUDA finish reading the temporary file before it is unlinked.
+    let mut temp = tempfile::Builder::new().prefix("velo-fp4l-").suffix(".cubin").tempfile()
+        .context("create temporary FP4L image")?;
+    temp.write_all(crate::ptx_embed::GPU_FP4L_CUBIN).context("stage embedded FP4L image")?;
+    let path = temp.into_temp_path();
+    let name = path.to_str().context("CUDA module path is not UTF-8")?;
+    dev.load_ptx(Ptx::from_file(name), XF_MODULE, XF_FNS).context("CUDA loading embedded sm_121a cubin")
 }
 
 /// `--fp4l-e2m1 cvt|int` (default cvt): the E2M1 decode in the NVFP4 expert kernels — the SM12x
@@ -282,27 +332,15 @@ pub(super) fn bf_wide(l: &Launcher, w: &CudaSlice<u16>, x: u64, y: u64, yf: u64,
               (w, x, y, yf, m as i32, k as i32, n as i32))
 }
 
-/// Whole-device co-residency of a gpu_fp4l entry at block 256 (the grid-barrier twin's guard): the PTX is
-/// loaded a second time through the raw driver API (cudarc keeps CudaFunction's handle private — the
-/// hc_fuse_co_residency precedent). Any failure returns 0 (the caller then never launches the barrier kernel).
-pub(super) fn xf_co_residency(name: &str) -> u32 {
-    use cudarc::driver::sys;
-    let Ok(ptx_c) = std::ffi::CString::new(crate::ptx_embed::GPU_FP4L) else { return 0; };
-    let mut module: sys::CUmodule = std::ptr::null_mut();
-    let r = unsafe { sys::cuModuleLoadDataEx(&mut module, ptx_c.as_ptr() as *const std::ffi::c_void, 0,
-                                             std::ptr::null_mut(), std::ptr::null_mut()) };
-    if r != sys::CUresult::CUDA_SUCCESS { return 0; }
-    let Ok(cname) = std::ffi::CString::new(name) else { return 0; };
-    let mut f: sys::CUfunction = std::ptr::null_mut();
-    if unsafe { sys::cuModuleGetFunction(&mut f, module, cname.as_ptr()) } != sys::CUresult::CUDA_SUCCESS { return 0; }
-    let mut per_sm: std::ffi::c_int = 0;
-    if unsafe { sys::cuOccupancyMaxActiveBlocksPerMultiprocessor(&mut per_sm, f, 256, 0) } != sys::CUresult::CUDA_SUCCESS { return 0; }
-    let mut dh: sys::CUdevice = 0;
-    if unsafe { sys::cuDeviceGet(&mut dh, 0) } != sys::CUresult::CUDA_SUCCESS { return 0; }
-    let mut sms: std::ffi::c_int = 0;
-    if unsafe { sys::cuDeviceGetAttribute(&mut sms, sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dh) }
-        != sys::CUresult::CUDA_SUCCESS { return 0; }
-    (per_sm.max(0) as u32).saturating_mul(sms.max(0) as u32)
+/// Whole-device co-residency for the exact image the scheduler will launch.
+/// A failed query disables the grid-barrier kernel.
+pub(super) fn xf_co_residency(dev: &Arc<CudaDevice>, name: &str) -> u32 {
+    use cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT;
+    if dev.bind_to_thread().is_err() { return 0; }
+    let Some(f) = dev.get_func(XF_MODULE, name) else { return 0; };
+    let per_sm = f.occupancy_max_active_blocks_per_multiprocessor(256, 0, None).unwrap_or(0);
+    let sms = dev.attribute(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT).unwrap_or(0);
+    per_sm.saturating_mul(sms.max(0) as u32)
 }
 
 /// xf_mx8_gemm_x2's per-member pointers, passed by value (kernel twin: `struct XfPair` in gpu_fp4l.cu).

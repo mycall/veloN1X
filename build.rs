@@ -60,6 +60,7 @@ fn main() {
     }
 
     let nvcc = PathBuf::from(&cuda_home).join(if windows_arm64 { "bin/nvcc.exe" } else { "bin/nvcc" });
+    if windows_arm64 { println!("cargo:rerun-if-changed={}", nvcc.display()); }
     let kernel_dir = PathBuf::from("kernels");
     let out_dir = if windows_arm64 {
         PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("ptx")
@@ -74,6 +75,7 @@ fn main() {
     // --probe-mxfp4): the mxf4nvf4 mma and cvt.e2m1x2 are sm_121a family-specific features that
     // plain sm_121 REJECTS, so it gets its own arch per file (the serving manifest stays sm_121
     // and byte-identical — the non-destruction contract).
+    let fp4l_src = if windows_arm64 { "gpu_fp4l_n1x.cu" } else { "gpu_fp4l.cu" };
     let kernels = [
         ("gpu_batch.cu", "gpu_batch.ptx", "sm_121"),
         ("gpu_kernels.cu", "gpu_kernels.ptx", "sm_121"),
@@ -106,7 +108,7 @@ fn main() {
         ("gpu_dsv41.cu", "gpu_dsv41.ptx", "sm_121a"),
         // FP4L (PLAN/FP4L_DESIGN.md): nvidia/Qwen3.8-Flash-Next-FP4-Local weight kernels (MXFP8 W8A16,
         // f16-weight, NVFP4 experts) for the EXL3 trunk; sm_121a for the e2m1x2 -> f16x2 cvt (SM12x family form).
-        (if windows_arm64 { "gpu_fp4l_n1x.cu" } else { "gpu_fp4l.cu" }, "gpu_fp4l.ptx", "sm_121a"),
+        (fp4l_src, "gpu_fp4l.ptx", "sm_121a"),
         // INKLING2 (PLAN/INKLING2_MINI_PORT.md): the Inkling-2 family module; sections are kernels/gpu_inkling2/*.cuh
         // (bands per leg, see the .cu). sm_121a for the FP4 / FP8 expert paths. Loaded by src/inkling2/gpu/ only.
         ("gpu_inkling2.cu", "gpu_inkling2.ptx", "sm_121a"),
@@ -452,6 +454,8 @@ fn main() {
     // cluster.rs build-id test exempts exactly these include targets as derived artifacts.
     let mut manifest: Vec<String> = kernels.iter().map(|(s, d, _)| format!("{s}:{d}")).collect();
     manifest.push(String::from("gpu_batch.cu:gpu_batch_b3.ptx")); // -DTQ_B3 variant of the first entry
+    let embed_fp4l_cubin = windows_arm64 && std::env::var_os("CARGO_FEATURE_N1X_CUBIN").is_some();
+    if embed_fp4l_cubin { manifest.push(format!("{fp4l_src}:gpu_fp4l.sm121a.cubin")); }
     println!("cargo:rustc-env=EMBEDDED_PTX_MANIFEST={}", manifest.join(";"));
 
     if !nvcc.exists() {
@@ -490,6 +494,15 @@ fn main() {
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
     let windows_flags = ["--use-local-env", "--std=c++17", "-Xcompiler=/Zc:preprocessor", "-Xcompiler=/Zc:__cplusplus"];
+    let mut windows_env = Vec::new();
+    if windows_arm64 {
+        for key in ["NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS", "NVCC_CCBIN", "CL", "_CL_"] {
+            println!("cargo:rerun-if-env-changed={key}");
+            if let Ok(value) = std::env::var(key) {
+                if !value.is_empty() { windows_env.push(format!("{key}={value}\0")); }
+            }
+        }
+    }
     let doorbell_bytes = std::fs::read("native/tp_doorbell.h").unwrap_or_default();
     let build_id_u64 = u64::from_str_radix(&build_id, 16).expect("build_id hex");
 
@@ -518,6 +531,7 @@ fn main() {
         if windows_arm64 {
             mix(b"aarch64-pc-windows-msvc --default-stream=per-thread --ptx -O3");
             for flag in windows_flags { mix(flag.as_bytes()); }
+            for value in &windows_env { mix(value.as_bytes()); }
         }
         mix(arch.as_bytes());
         for f in extra { mix(f.as_bytes()); }
@@ -644,6 +658,42 @@ fn main() {
     if !errs.is_empty() {
         panic!("{}", errs.join("\n\n"));
     }
+    if embed_fp4l_cubin {
+        build_n1x_fp4l_cubin(&out_dir, &PathBuf::from(&cuda_home).join("bin/ptxas.exe"));
+    }
+}
+
+/// Assemble the final, build-ID-stamped PTX. A PTX re-stamp must invalidate its cubin too.
+fn build_n1x_fp4l_cubin(out: &std::path::Path, ptxas: &std::path::Path) {
+    use sha2::{Digest, Sha256};
+    println!("cargo:rerun-if-changed={}", ptxas.display());
+    let version = Command::new(ptxas).arg("--version").output().expect("run ptxas --version");
+    assert!(version.status.success(), "ptxas --version failed");
+    let flags = ["--gpu-name=sm_121a", "--opt-level=3"];
+    let ptx = out.join("gpu_fp4l.ptx");
+    let dst = out.join("gpu_fp4l.sm121a.cubin");
+    let receipt = out.join("gpu_fp4l.sm121a.cubin.sha256");
+    let mut digest = Sha256::new();
+    digest.update(&version.stdout);
+    for flag in flags { digest.update([0]); digest.update(flag.as_bytes()); }
+    digest.update([0]);
+    digest.update(std::fs::read(&ptx).expect("read final FP4L PTX"));
+    let key = format!("{:x}", digest.finalize());
+    let stamp = |bytes: &[u8]| format!("{key} {:x}\n", Sha256::digest(bytes));
+    if let (Ok(existing), Ok(saved)) = (std::fs::read(&dst), std::fs::read_to_string(&receipt)) {
+        if stamp(&existing) == saved { return; }
+    }
+    let tmp = out.join(format!("gpu_fp4l.{}.tmp.cubin", std::process::id()));
+    let result = Command::new(ptxas).args(flags).arg(&ptx).arg("-o").arg(&tmp)
+        .output().expect("assemble native N1X FP4L cubin");
+    if !result.status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        panic!("FP4L ptxas failed: {}", String::from_utf8_lossy(&result.stderr));
+    }
+    let bytes = std::fs::read(&tmp).expect("read assembled FP4L cubin");
+    assert!(bytes.starts_with(b"\x7fELF"), "ptxas returned an invalid FP4L cubin");
+    std::fs::rename(&tmp, &dst).expect("install FP4L cubin");
+    std::fs::write(receipt, stamp(&bytes)).expect("write FP4L cubin receipt");
 }
 
 /// Safely re-stamp the single 64-bit `KERNEL_BUILD_ID` immediate inside `.entry *kernel_build_id(...) { ... }`

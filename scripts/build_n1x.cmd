@@ -3,6 +3,10 @@ setlocal
 set "verb=build"
 if /I "%~1"=="check" set "verb=check"
 if not "%~1"=="" if /I not "%~1"=="check" if /I not "%~1"=="build" exit /b 2
+set "image_flags="
+if /I "%~2"=="cubin" set "image_flags=--features n1x-cubin"
+if not "%~2"=="" if not defined image_flags exit /b 2
+if not "%~3"=="" exit /b 2
 if not defined CUDA_PATH (
     echo CUDA_PATH must identify the Windows ARM64 CUDA Toolkit. 1>&2
     exit /b 1
@@ -18,7 +22,7 @@ if errorlevel 1 exit /b 1
 set "CUDA_ROOT=%CUDA_PATH%"
 set "PATH=%CUDA_PATH%\bin\arm64;%PATH%"
 pushd "%~dp0.."
-cargo --config "build.rustc-wrapper=''" %verb% --locked --release --target aarch64-pc-windows-msvc --bin gb10_inference
+cargo --config "build.rustc-wrapper=''" %verb% --locked --release --target aarch64-pc-windows-msvc --bin gb10_inference %image_flags%
 set "result=%ERRORLEVEL%"
 popd
 exit /b %result%
