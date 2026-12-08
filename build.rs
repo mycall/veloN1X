@@ -33,6 +33,7 @@ fn main() {
             .include(format!("{root}/include")).compile("n1x_budget");
         println!("cargo:rustc-link-lib=dxgi");
         println!("cargo:rustc-link-lib=psapi");
+        println!("cargo:rustc-link-lib=pdh");
         root
     } else {
         std::env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda".to_string())

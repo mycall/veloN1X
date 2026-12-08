@@ -27,7 +27,9 @@ static void report(const char* phase, uint64_t held, const N1xBudget& b) {
     std::fflush(stdout);
 }
 static bool room(const N1xBudget& b, uint64_t next) {
-    return b.cuda_free >= gpu_floor + next && b.local_budget >= b.local_usage + gpu_floor + next &&
+    const uint64_t dedicated = b.dedicated - std::min(b.dedicated, b.adapter_dedicated_usage);
+    const uint64_t shared = b.shared - std::min(b.shared, b.adapter_shared_usage);
+    return dedicated + shared >= gpu_floor + next && b.cuda_free >= gpu_floor + next && b.local_budget >= b.local_usage + gpu_floor + next &&
            std::min(b.host_available,b.commit_available) >= host_floor + next;
 }
 __global__ void pattern(uint32_t* p, uint32_t words, uint32_t block, uint32_t offset, bool verify, uint32_t* errors) {

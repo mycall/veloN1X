@@ -1,5 +1,8 @@
 #include <windows.h>
 #include <psapi.h>
+#include <pdh.h>
+#include <pdhmsg.h>
+#include <cwchar>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <cuda.h>
@@ -17,6 +20,33 @@ extern "C" int velo_n1x_host_memory(uint64_t* available, uint64_t* commit) {
     *available = uint64_t(perf.PhysicalAvailable) * perf.PageSize;
     *commit = uint64_t(perf.CommitLimit - perf.CommitTotal) * perf.PageSize;
     return 0;
+}
+
+// WDDM can report the same CUDA free bytes to two processes. Read the adapter
+// counters for the CUDA LUID so admission also sees memory held by other clients.
+static bool adapter_usage(const LUID& luid, unsigned node, N1xBudget* out) {
+    PDH_HQUERY query{};
+    if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS) return false;
+    PDH_HCOUNTER counters[2]{};
+    const wchar_t* names[] = {L"Dedicated Usage", L"Shared Usage"};
+    bool ok = true;
+    for (int i = 0; ok && i < 2; ++i) {
+        wchar_t path[160];
+        swprintf_s(path, L"\\GPU Adapter Memory(luid_0x%08lx_0x%08lx_phys_%u)\\%ls",
+                   static_cast<DWORD>(luid.HighPart), luid.LowPart, node, names[i]);
+        ok = PdhAddEnglishCounterW(query, path, 0, &counters[i]) == ERROR_SUCCESS;
+    }
+    ok = ok && PdhCollectQueryData(query) == ERROR_SUCCESS;
+    uint64_t* usage[] = {&out->adapter_dedicated_usage, &out->adapter_shared_usage};
+    for (int i = 0; ok && i < 2; ++i) {
+        PDH_RAW_COUNTER raw{};
+        ok = PdhGetRawCounterValue(counters[i], nullptr, &raw) == ERROR_SUCCESS &&
+             (raw.CStatus == PDH_CSTATUS_VALID_DATA || raw.CStatus == PDH_CSTATUS_NEW_DATA) &&
+             raw.FirstValue >= 0;
+        if (ok) *usage[i] = static_cast<uint64_t>(raw.FirstValue);
+    }
+    PdhCloseQuery(query);
+    return ok;
 }
 
 extern "C" int velo_n1x_budget(N1xBudget* out) {
@@ -50,6 +80,7 @@ extern "C" int velo_n1x_budget(N1xBudget* out) {
         out->local_usage = info.CurrentUsage;
         out->cuda_free = free_bytes;
         out->cuda_total = total_bytes;
+        if (!adapter_usage(desc.AdapterLuid, node, out)) return 9;
         return velo_n1x_host_memory(&out->host_available, &out->commit_available) ? 8 : 0;
     }
 }

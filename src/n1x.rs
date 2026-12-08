@@ -31,6 +31,7 @@ pub(crate) fn thread_cpu_ms() -> f64 {
 struct Budget {
     dedicated: u64, shared: u64, local_budget: u64, local_usage: u64,
     cuda_free: u64, cuda_total: u64, host_available: u64, commit_available: u64,
+    adapter_dedicated_usage: u64, adapter_shared_usage: u64,
 }
 
 extern "C" {
@@ -49,7 +50,10 @@ pub fn check_fp4l_fit(dir: &str, parts: crate::exl3_serve::FitParts, lanes: usiz
     let rc = unsafe { velo_n1x_budget(&mut b) };
     ensure!(rc == 0, "could not query native CUDA/DXGI/host budgets (stage {rc})");
     let gib = |n: u64| n as f64 / (1u64 << 30) as f64;
-    let gpu_room = b.cuda_free.min(b.local_budget.saturating_sub(b.local_usage));
+    let free_dedicated = b.dedicated.saturating_sub(b.adapter_dedicated_usage);
+    let free_shared = b.shared.saturating_sub(b.adapter_shared_usage);
+    let adapter_room = free_dedicated.saturating_add(free_shared);
+    let gpu_room = adapter_room.min(b.cuda_free).min(b.local_budget.saturating_sub(b.local_usage));
     let host_room = b.host_available.min(b.commit_available);
     let sidecar = crate::fp4l::mtp_sidecar_in_dir(std::path::Path::new(dir))
         .map(std::fs::metadata).transpose()?.map_or(0, |m| m.len());
@@ -59,12 +63,13 @@ pub fn check_fp4l_fit(dir: &str, parts: crate::exl3_serve::FitParts, lanes: usiz
     // LOCAL.CurrentUsage is process-local. Other processes can occupy the carveout too.
     // In the conservative placement estimate, up to the entire shared region could be
     // included in current free device bytes. Charge the remaining demand to host headroom.
-    let dedicated_room = gpu_room.saturating_sub(b.shared).min(b.dedicated.saturating_sub(b.local_usage));
+    let dedicated_room = gpu_room.saturating_sub(free_shared).min(free_dedicated);
     let spill = gpu_need.saturating_sub(dedicated_room);
     // Allow for temporary per-layer reads, repacking and the process working set.
     let host_need = (4 << 30) + spill + if ple == "ram" { parts.table } else { 0 };
     eprintln!("[N1X] dedicated {:.2} + shared {:.2} GiB; local budget {:.2}, CUDA free {:.2}; estimated GPU peak {:.2}, host room {:.2} GiB",
         gib(b.dedicated), gib(b.shared), gib(b.local_budget), gib(b.cuda_free), gib(gpu_need), gib(host_room));
+    eprintln!("[N1X] adapter-wide remaining: dedicated {:.2}, shared {:.2} GiB", gib(free_dedicated), gib(free_shared));
     ensure!(gpu_need + reserve <= gpu_room,
         "FP4-Local requires {:.2} GiB including reserve; {:.2} GiB available to device allocations", gib(gpu_need+reserve), gib(gpu_room));
     ensure!(host_need + reserve <= host_room,
