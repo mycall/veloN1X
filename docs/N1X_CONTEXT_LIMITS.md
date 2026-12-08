@@ -105,7 +105,7 @@ The Base pack used forced PTX with fusion enabled and MTP disabled. All eight th
 | Existing path (default) | 1,395.4 | 32.39 | 5.426 |
 | Fused gate/up and SiLU, original 16-row implementation | 1,260.4 | 32.93 | 5.519 |
 
-Fusion lowered prefill throughput by 9.7% in the clean pair, so the existing path remains the default. Fusion affects prefill. A single completion per mode does not establish a decode speed difference. To reproduce this original 16-row comparison, use revision `648aa99`. Launch DotH with `-Profile Concurrent -Fp4lImage cubin`, then run `pwsh -File scripts/bench_n1x.ps1 -Port 9000 -Suite ContextLimit -Clients 1 -ContextTokens 2208 -FirstBook 0 -OutputDirectory target/smoke-off`. Restart with `-FuseExpertGate` and a fresh output directory for the second measurement. [Workload and timing fields](../scripts/bench_n1x.ps1)
+The original 16-row design lowered prefill throughput by 9.7% in the clean pair. Revision `648aa99` therefore kept fusion opt-in. Each mode generated one completion in this comparison. To reproduce it at that revision, launch DotH with `-Profile Concurrent -Fp4lImage cubin`, then run `pwsh -File scripts/bench_n1x.ps1 -Port 9000 -Suite ContextLimit -Clients 1 -ContextTokens 2208 -FirstBook 0 -OutputDirectory target/smoke-off`. Restart with `-FuseExpertGate` and a fresh output directory for the second measurement. [Workload and timing fields](../scripts/bench_n1x.ps1)
 
 ### 64-row fused NVFP4 expert prefill
 
@@ -120,9 +120,29 @@ Both the offline cubin and driver-compiled PTX matched the unfused Tensor Core G
 | Unfused | 1,423.9 / 1,472.5 / 1,476.3 | 1,472.5 | 48.91 | 4.014 s |
 | Pipelined fusion | 1,426.9 / 1,519.9 / 1,496.6 | 1,496.6 | 48.97 | 3.968 s |
 
-Median prefill throughput rose 1.6%. Paired gains ranged from 0.2% on the first request to 3.2%. First-request decode was 32.37 and 32.38 tok/s respectively and rose on successive requests in both modes. This small, single-prompt result supports keeping the 64-row implementation available via `-FuseExpertGate`. The broader serving default remains unfused.
+Median prefill throughput rose 1.6%. Paired gains ranged from 0.2% on the first request to 3.2%. First-request decode was 32.37 and 32.38 tok/s respectively and rose on successive requests in both modes. Fusion was opt-in on the measured revision (`699628d`). The subsequent native N1X release enables it by default.
 
 With fusion enabled, both local packs answered all eight thinking-enabled questions correctly and reproduced their archived token IDs. DotH matched 998 IDs in that suite and 512 more in the four archived fixtures. Base matched 998 IDs with MTP disabled. The DotH quality run exercised 73 packed rounds, and both models recorded six interleaved decode steps. [Answer and token checks](../scripts/test_n1x_expert_quality.ps1)
+
+### Default fusion and chipset tuning
+
+Eligible Qwen3.8 FP4-Local expert prefill now uses fusion by default on native Windows ARM64. The launcher accepts `-DisableExpertGateFusion`, and the engine accepts `--n1x-fuse-expert-gate off`. The N1X GPU kernel skips empty 16-row groups in partial 64-row tiles. The CPU reuses complete embeddings when the same three-token history recurs within an SSD-backed prefill gather. These changes can be cherry-picked separately (`f88f31d`, `01cc646`, `45eece1`).
+
+**DotH PP2048/TG128.** The same 48-SM N1X at the 96 GiB carveout ran three requests per build, using offline cubin, one active client, 1,024-token prefill chunks and the same warm-up before each request. Each arm started a fresh server. The GPU-only arm ran first, followed by the previous fused build and then the combined default. All nine requests processed the same 2,048 uncached tokens, recalled the key and returned the same 128-token answer. Each server logged the MT4 fused launch. [Workload](../scripts/bench_n1x.ps1)
+
+| Build | Prefill tok/s in request order | Median prefill tok/s | Median decode tok/s | Median client wall time |
+|---|---|---:|---:|---:|
+| Previous fused build (`699628d`, explicit on) | 1,431.5 / 1,490.9 / 1,495.3 | 1,490.9 | 48.82 | 4.001 s |
+| Skip empty GPU row groups (explicit on) | 1,440.2 / 1,527.3 / 1,503.0 | 1,503.0 | 49.51 | 3.932 s |
+| GPU tuning and CPU embedding reuse (default) | 1,490.2 / 1,598.3 / 1,534.8 | 1,534.8 | 48.74 | 3.914 s |
+
+Median prefill rose 0.8% with the GPU change alone and 2.9% with both changes. Median wall time fell 2.2% with both changes. The decode medians for the previous and combined builds differed by 0.08 tok/s. These three-request results describe this repetitive prompt and single active client.
+
+The tokenizer IDs show why prompt content matters for the CPU change. The benchmark's two prefill gathers contained 40 and 41 distinct three-token histories. Including the final token processed separately, the calculated number of positioned code and scale reads fell from 65,536 to 2,624. The first 2,048 tokens of the porting guide gave 932 and 917 distinct histories and 59,200 calculated reads. The guide sample was tokenized only. These counts describe application calls, and Windows can satisfy them from its file cache.
+
+**Native release checks.** The offline cubin and driver-compiled PTX each matched the unfused projection and activation on 1,175,040 FP16 outputs. Cases covered both sides of the 16-, 32-, 48- and 64-row boundaries and a 130-row expert. CUDA 13.5 assembled the specialized kernel with 120 registers per thread, 48 KiB shared per block and zero spills, allowing two resident blocks per SM. The SSD row-reuse test matched an independent builder across 10,485,760 FP16 words, including repeated histories across worker boundaries and a fully unique chunk. [GPU probe](../src/exl3_forward/fp4l_fwd/probe_gpu.rs) · [CPU test](../src/exl3_forward/ple/row_reuse.rs)
+
+With the fusion setting omitted, DotH (cubin, MTP enabled) and Base (PTX, MTP disabled) each answered all eight thinking-enabled cases correctly and reproduced all 998 archived generated token IDs. DotH also reproduced all 512 IDs from the four code, prose, long-prompt and multi-turn fixtures. DotH recorded 73 packed rounds, and both packs recorded six interleaved decode steps. An explicit-off DotH server confirmed the CLI override, used the unfused path and reproduced the archived 128-token long-prompt answer. The independent live SSD embedding check found zero mismatches in 9,704,960 FP16 words over seven prefill gathers including startup. The tested native executable has kernel ID `6f75baca3b0f8eca` and SHA-256 `ec15619ef9acb9f0cded90744b06a2f89bd3bbf0ad890fdffc083e8978811357`. [Token checks](../scripts/test_n1x_expert_quality.ps1) · [Native release runner](../scripts/test_n1x.ps1)
 
 ### Previous native release trials
 
