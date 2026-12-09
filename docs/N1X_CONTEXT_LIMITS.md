@@ -43,6 +43,40 @@ Each fresh server then served one four-client streaming group with 2,048 input t
 
 The short trials establish four-lane operation for these requests. The archived trial used much longer prompts and lazy graph capture. Its 131,072-token C4 setting remains outside the usable matrix. A single timed group per draft mode gives insufficient evidence to rank them by speed. [Archived timings](N1X_CONTEXT_RUNS.csv) · [Streaming workload](../scripts/bench_n1x.ps1)
 
+## Concurrent prefill scheduling at 96 GB
+
+With two streams already generating and a third request joining, the Qwen3.8 Concurrent preset's 1,024-token chunks gave the shortest wait for first content and the shortest group wall time. A 512-token chunk reduced the ongoing streams' p95 pause by 32% at a group wall cost of 5%. The 256-token policy reduced pauses further and more than doubled the joiner's wait.
+
+| Prefill tokens per competing chunk | Ongoing stream p95 gap (ms) | Worst gap observed (ms) | Joiner first content (s) | All three finished (s) |
+|---:|---:|---:|---:|---:|
+| 1,024 | 750 | 1,083 | 3.714 | 11.617 |
+| 512 | 511 | 764 | 4.967 | 12.237 |
+| 256 | 398 | 585 | 7.812 | 14.081 |
+
+Each arm used one warm-up and three timed repetitions on a fresh DotH + DFlash2 server at four lanes × 65,536 tokens. Runs used boost, the 96 GB carveout, two interleaved decode steps, `--spec-lanes-max 0`, graph precapture on and prefix caching off. Two clients requested 256 generated tokens each. After both had emitted text, a third sent a 4,133-token passphrase request. Every stream matched its baseline generated token IDs, including termination, across all 12 groups. All 12 exercised nested packed decode. The timed arms ran in blocks in the order 1,024, 256, 512 on engine `f4cae791` with kernel build `ed80af55ddc8d46f`.
+
+The p95 column takes consecutive nonempty content events whose gap overlaps the joiner's wait, calculates the nearest-rank p95 for each ongoing stream, and reports the median of the worse stream in each group. The worst-gap column is the maximum over all timed streams. The time columns are medians. Speculation can deliver several tokens in a content event. These results describe three active clients in a four-lane server. [Streaming fixture](../scripts/test_n1x_prefill_pair.ps1)
+
+For the midpoint use `.\scripts\run_n1x.ps1 -EngineArgs @('--chunked-prefill','cap512')`. The policy caps an interleaved chunk at 512 when the scheduler sees a decoding lane and uses the configured chunk on solo prefill. `auto` is the throughput-oriented default. `sarathi` provides the 256-token setting for this workload. The midpoint timing above used a fixed 512-token base on the original executable. Both incumbent prompts fit in one chunk at every setting.
+
+Two follow-up groups on the rebuilt ARM64 cubin release exercised `cap512` through the launcher with a 1,024-token base. Both matched all baseline token IDs and ran 16 nested packed decode steps, double the 1,024-token control's eight interleaved steps. In the warm group the worse stream's p95 gap was 487 ms, the joiner received first content in 4.832 s, and all three finished in 11.757 s.
+
+## Long-context decode on DotH + DFlash2
+
+With a single client, DFlash2 verified **eight rows** per target top-k launch throughout the captured windows. Sparse attention spent most of its time gathering the selected KV rows. At 65,536 input tokens, top-k accounted for 0.32% of summed GPU kernel time. The pooled scorer's cost increased more with context length.
+
+| Uncached input tokens | Launches per stage | Pooled scoring (µs) | Top-k (µs) | KV gather (µs) | Combine (µs) |
+|---:|---:|---:|---:|---:|---:|
+| 8,200 | 155 | 10.4 | 10.6 | 198.4 | 11.0 |
+| 32,768 | 144 | 24.1 | 13.3 | 206.3 | 7.8 |
+| 65,536 | 144 | 41.6 | 19.5 | 195.1 | 7.8 |
+
+Values are mean device microseconds per kernel launch from Nsight Systems 2026.5.2, CUDA graph node tracing, one window per context. Each request generated 384 tokens at temperature zero on a one-lane DotH + DFlash2 server with Q8 KV, a 67,584-token window, a 1,024-token prefill chunk and lazy graph capture. The prompt ended with the same Rust LRU-cache task after repeated single-token padding. Collection started after the third visible content event and stopped at the 64th. GPU kernel durations under profiling do not measure user-visible decode throughput. Plain single-row decode and simultaneous long requests have different launch shapes.
+
+The stage names in launch order were `qsa_score_pooled_mr`, `xq_qsa_topk_asc3`, `xq_attn_sel_hg3` and `xq_attn_sel_combine`. At 32K the gather used 3.54% of summed kernel time. DFlash2's own `gqa_attn_band_ring_b` used 10.14%, and the target's FP4 expert gate/up and down kernels together used 30.72%. [Target attention dispatch](../src/exl3_forward/attn.rs) · [Drafter attention dispatch](../src/dflash2/round/draft.rs)
+
+A second 32,768-token trace forced `--exl3-sel-gather hg1`, which assigns one head to each warp. It averaged 266.8 µs over 153 eight-row gathers. The default assigns three heads per warp for this shape and averaged 206.3 µs over 144 gathers. The runs had different warm-up histories and other kernels also varied in duration. This comparison supports keeping the current dispatch for eight-row verification.
+
 ## Capacity and recall at the 8 GB setting
 
 The December 8 post-reboot trials used the same local DotH pack on the same 48-SM laptop, plugged in on the Balanced power scheme. Windows reported 7.99 GiB dedicated and 94.80 GiB shared, or 102.79 GiB combined. The pre-load DXGI local budget was 102.03 GiB and CUDA reported 101.84 GiB free. At the 96 GB setting these readings were 111.24 GiB combined, 110.49 GiB budget and 103.24 GiB free.

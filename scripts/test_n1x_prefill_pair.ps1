@@ -6,11 +6,14 @@ On identical idle native DotH boots, set --n1x-prefill-pair off, then on. Use
 --prefix-cache off --dump-tokens. Redirect each server's stderr to its own file.
 Run with -Mode Off -TokenLog off.log -OutputPath off.json, then
 -Mode On -TokenLog on.log -OutputPath on.json -ReferencePath off.json.
+For chunk-size comparisons keep packing on in both boots, select
+--chunked-prefill auto, cap512 or sarathi, and use -Mode Chunk for both receipts.
+Pass the first Chunk receipt with -ReferencePath to check exact output.
 #>
 [CmdletBinding()]
 param(
     [ValidateRange(1,65535)] [int]$Port = 9000,
-    [Parameter(Mandatory)] [ValidateSet('Off','On')] [string]$Mode,
+    [Parameter(Mandatory)] [ValidateSet('Off','On','Chunk')] [string]$Mode,
     [Parameter(Mandatory)] [string]$TokenLog,
     [Parameter(Mandatory)] [string]$OutputPath,
     [string]$ReferencePath
@@ -42,6 +45,7 @@ public sealed class N1xPairStream {
     public string Id, Finish;
     public int PromptTokens, CompletionTokens, Cached;
     public double Started { get; } = Now();
+    public double Finished { get; private set; }
     public N1xPairStream(string url, string json) { Done = Read(url, json); }
 
     async Task Read(string url, string json) {
@@ -59,6 +63,7 @@ public sealed class N1xPairStream {
                 if (data == "[DONE]") {
                     if (Arrivals.Count == 0 || CompletionTokens < 1 || (Finish != "stop" && Finish != "length"))
                         throw new IOException("Incomplete stream or unexpected finish: " + Finish);
+                    Finished = at;
                     return;
                 }
                 using var doc = JsonDocument.Parse(data);
@@ -152,39 +157,46 @@ if ($initial.disabled -ne 0 -or $delta.disabled -ne 0 -or $delta.nestedSteps -le
     throw "Required serving arms did not run: $($delta | ConvertTo-Json -Compress)"
 }
 if (($Mode -eq 'Off' -and ($delta.nested -ne 0 -or $delta.prefillSkips -lt 2)) -or
-    ($Mode -eq 'On' -and $delta.nested -le 0)) { throw "Unexpected nested packing for ${Mode}: $($delta | ConvertTo-Json -Compress)" }
+    ($Mode -ne 'Off' -and $delta.nested -le 0)) { throw "Unexpected nested packing for ${Mode}: $($delta | ConvertTo-Json -Compress)" }
 if ($joiner.Content.ToString() -cnotmatch '\bMARBLE\b') { throw "Joiner lost its passphrase: $($joiner.Content)" }
 
 $rows = @(for ($i=0; $i -lt 3; $i++) {
     $s = $streams[$i]
     if ($s.Cached -ne 0) { throw 'Use --prefix-cache off for both arms.' }
-    $gap = 0.0
+    $gaps = [Collections.Generic.List[double]]::new()
     if ($i -lt 2) {
         if ($s.Arrivals[0] -gt $joiner.Started -or $s.Arrivals[-1] -le $joiner.Arrivals[0]) { throw "Incumbent $i did not span the joining prefill." }
         for ($j=1; $j -lt $s.Arrivals.Count; $j++) {
             # Full consecutive-content gap if any part of that gap overlaps the joiner's wait.
             if ($s.Arrivals[$j] -gt $joiner.Started -and $s.Arrivals[$j-1] -lt $joiner.Arrivals[0]) {
-                $gap = [Math]::Max($gap, $s.Arrivals[$j] - $s.Arrivals[$j-1])
+                $gaps.Add($s.Arrivals[$j] - $s.Arrivals[$j-1])
             }
         }
+        $gaps.Sort()
     }
     [ordered]@{name=@('incumbent_code','incumbent_birds','joiner')[$i];id=$s.Id;request=$requests[$i];content=$s.Content.ToString()
         prompt_tokens=$s.PromptTokens;completion_tokens=$s.CompletionTokens;finish=$s.Finish;ids=(Token-Ids $s)
-        ttft_ms=$s.Arrivals[0]-$s.Started;max_joining_gap_ms=$(if ($i -lt 2) { $gap })}
+        ttft_ms=$s.Arrivals[0]-$s.Started;max_joining_gap_ms=$(if ($gaps.Count) { $gaps[$gaps.Count-1] })
+        joining_gap_count=$gaps.Count
+        p95_joining_gap_ms=$(if ($gaps.Count) { $gaps[[int][Math]::Ceiling(0.95*$gaps.Count)-1] })}
 })
-$receipt = [ordered]@{mode=$Mode;counters=$delta;streams=$rows}
+$lastFinished = ($streams.Finished | Measure-Object -Maximum).Maximum
+$receipt = [ordered]@{mode=$Mode;counters=$delta;streams=$rows;wall_ms=$lastFinished - $incumbents[0].Started}
 $receipt | ConvertTo-Json -Depth 9 | Set-Content -LiteralPath $OutputPath -Encoding utf8
-if ($Mode -eq 'On') {
+if ($Mode -eq 'On' -or ($Mode -eq 'Chunk' -and $ReferencePath)) {
     $ref = Get-Content -Raw -LiteralPath $ReferencePath | ConvertFrom-Json
-    if ($ref.mode -ne 'Off' -or $ref.streams.Count -ne 3 -or $ref.counters.nested -ne 0 -or $ref.counters.nestedSteps -le 0) { throw 'Invalid Off receipt.' }
+    $referenceMode = if ($Mode -eq 'On') { 'Off' } else { 'Chunk' }
+    if ($ref.mode -ne $referenceMode -or $ref.streams.Count -ne 3 -or $ref.counters.nestedSteps -le 0 -or
+        ($Mode -eq 'On' -and $ref.counters.nested -ne 0) -or
+        ($Mode -eq 'Chunk' -and $ref.counters.nested -le 0)) { throw "Invalid $referenceMode receipt." }
     for ($i=0; $i -lt 3; $i++) {
         $a=$ref.streams[$i]; $b=$rows[$i]
         if ($a.name -ne $b.name -or $a.finish -ne $b.finish -or $a.prompt_tokens -ne $b.prompt_tokens -or
-            $a.content -cne $b.content -or ($a.ids -join ',') -cne ($b.ids -join ',')) { throw "$($b.name) output or token IDs differ from Off." }
+            $a.content -cne $b.content -or ($a.ids -join ',') -cne ($b.ids -join ',')) { throw "$($b.name) output or token IDs differ from the reference." }
         if ($a.request.model -cne $b.request.model -or $a.request.messages[0].content -cne $b.request.messages[0].content -or
-            $a.request.max_tokens -ne $b.request.max_tokens) { throw "$($b.name) request differs from Off." }
+            $a.request.max_tokens -ne $b.request.max_tokens) { throw "$($b.name) request differs from the reference." }
     }
-    Write-Host ('Off -> On: joiner TTFT {0:N0} -> {1:N0} ms, max joining gaps {2:N0} -> {3:N0} and {4:N0} -> {5:N0} ms. All 3 token traces match.' -f
+    Write-Host ("$referenceMode -> ${Mode}: joiner TTFT {0:N0} -> {1:N0} ms, max joining gaps {2:N0} -> {3:N0} and {4:N0} -> {5:N0} ms. All 3 token traces match." -f
         $ref.streams[2].ttft_ms,$rows[2].ttft_ms,$ref.streams[0].max_joining_gap_ms,$rows[0].max_joining_gap_ms,$ref.streams[1].max_joining_gap_ms,$rows[1].max_joining_gap_ms)
 }
 Write-Host "$Mode completed with $($delta.nested) nested packed rounds and $($delta.nestedSteps) interleaved steps. Receipt: $OutputPath"

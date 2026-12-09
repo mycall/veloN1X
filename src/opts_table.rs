@@ -1730,8 +1730,8 @@ pub const REG: &[Opt] = &[
     // ---- Wave 7 (C42/C32a/C6): Kelly-Stall scheduler, Sarathi-Serve chunked prefill, Inkling-2-Mini Pass-1 WFD ----
     Opt { flag: "scheduler", env: "", ty: Ty::Choice(&["kelly-stall", "fifo"]), def: "kelly-stall", cat: Cat::Serve, scope: Scope::Head, vis: Vis::Adv,
           help: "Wave 7 (C42) request admission and prefill-lane policy: kelly-stall (default: shortest-remaining-work with quadratic stall-area aging so short chats never queue behind 64K prompts and long prompts never starve; 100% lossless) or fifo (strict arrival order)" },
-    Opt { flag: "chunked-prefill", env: "", ty: Ty::Choice(&["auto", "sarathi"]), def: "auto", cat: Cat::Serve, scope: Scope::Head, vis: Vis::Adv,
-          help: "Wave 7 (C32a) chunked-prefill interleaving policy: auto (default: peak prefill throughput with 512/1024-token chunks) or sarathi (opt-in low-ITL-jitter mode: tightens to 256/128-token chunks + decode piggybacking while decode lanes run, cutting p99 ITL stutter by ~2.75x; 100% lossless)" },
+    Opt { flag: "chunked-prefill", env: "", ty: Ty::Choice(&["auto", "cap512", "sarathi"]), def: "auto", cat: Cat::Serve, scope: Scope::Head, vis: Vis::Adv,
+          help: "Use the configured chunk for solo prefill. While other lanes decode, auto uses the engine's usual interleaved chunk, cap512 caps that chunk at 512 tokens, and sarathi uses up to 256 tokens (128 with eight or more decoding lanes)." },
     Opt { flag: "inkling2-wfd", env: "", ty: Ty::Choice(&["off", "auto", "on"]), def: "off", cat: Cat::Spec, scope: Scope::Spmd, vis: Vis::Adv,
           help: "Wave 7 (C6) Inkling-2-Mini opt-in weight-free Pass-1 looping self-drafting (0 extra VRAM, bit-exact 3-pass verify when --mtp off): off (default), auto, or on (wins +6.9% on math/code; bundled MTP drafter is preferred when present)" },
     // ---- C46-MLA: Helix Sequence-Sharded MLA KV Parallelism ----

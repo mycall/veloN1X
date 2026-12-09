@@ -9,10 +9,11 @@
 //! - **Shortest-Remaining-Prefill Lane Selection:** among active prefilling lanes, advances the lane with
 //!   the smallest remaining prompt work (aged by chunks waited) so short prompts finish prefill and start
 //!   streaming immediately instead of sitting behind a 64K prompt.
-//! - **Sarathi-Serve Adaptive Chunking (`--chunked-prefill sarathi`, default):** keeps full `base_chunk`
+//! - **Sarathi-Serve Adaptive Chunking (`--chunked-prefill sarathi`):** keeps full `base_chunk`
 //!   (`1024`–`2048`) when no lane is decoding (0% solo cold TTFT cost!), and tightens chunks to `256` tokens
 //!   with decode piggybacking when decoding lanes are active, bounding p99 ITL stutter by `3.8x–6.6x`!
-//! - **100% Lossless:** affects ONLY request/chunk scheduling order, never token math or sampling distributions.
+//! - `--chunked-prefill cap512` preserves the solo chunk and caps the usual interleaved chunk at 512.
+//!   Chunk size determines the row count passed to the model's prefill kernels.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
@@ -25,12 +26,13 @@ pub enum SchedPolicy {
     KellyStall = 1,
 }
 
-/// Chunked-prefill interleaving / decode piggybacking policy (`--chunked-prefill sarathi|auto`).
+/// Prompt chunk sizing while another lane decodes (`--chunked-prefill`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ChunkedPrefillMode {
     Auto = 0,
     Sarathi = 1,
+    Cap512 = 2,
 }
 
 static SCHED_POLICY: AtomicU8 = AtomicU8::new(SchedPolicy::KellyStall as u8);
@@ -47,8 +49,9 @@ pub fn sched_policy() -> SchedPolicy {
 #[inline]
 pub fn chunked_prefill_mode() -> ChunkedPrefillMode {
     match CHUNKED_MODE.load(Ordering::Relaxed) {
-        0 => ChunkedPrefillMode::Auto,
-        _ => ChunkedPrefillMode::Sarathi,
+        1 => ChunkedPrefillMode::Sarathi,
+        2 => ChunkedPrefillMode::Cap512,
+        _ => ChunkedPrefillMode::Auto,
     }
 }
 
@@ -63,7 +66,8 @@ pub fn set_from_args(args: &[String]) -> anyhow::Result<(SchedPolicy, ChunkedPre
     let cm = match raw_c.as_deref() {
         None | Some("auto" | "interleave") => ChunkedPrefillMode::Auto,
         Some("sarathi") => ChunkedPrefillMode::Sarathi,
-        Some(other) => anyhow::bail!("--chunked-prefill {other}: expected auto (default) or sarathi"),
+        Some("cap512") => ChunkedPrefillMode::Cap512,
+        Some(other) => anyhow::bail!("--chunked-prefill {other}: expected auto (default), cap512 or sarathi"),
     };
     SCHED_POLICY.store(pol as u8, Ordering::Relaxed);
     CHUNKED_MODE.store(cm as u8, Ordering::Relaxed);
@@ -137,6 +141,7 @@ pub fn pick_prefill_lane(candidates: &[(usize, usize, f64)], policy: SchedPolicy
 ///   - Under `Sarathi`: returns stall-bounded chunk (`256`, tightening to `128` when `n_decoding >= 8`) so
 ///     concurrent decode ITL stays smooth even during 32K–128K prefills.
 ///   - Under `Auto`: returns `legacy_interleave_chunk` (e.g. `512` on Inkling-2, `1024` on Ling32).
+///   - Under `Cap512`: also limits this engine's interleaved chunk to 512 tokens.
 #[inline]
 pub fn prefill_chunk_size(
     mode: ChunkedPrefillMode,
@@ -149,6 +154,7 @@ pub fn prefill_chunk_size(
     }
     match mode {
         ChunkedPrefillMode::Auto => legacy_interleave_chunk.min(solo_chunk),
+        ChunkedPrefillMode::Cap512 => legacy_interleave_chunk.min(solo_chunk).min(512),
         ChunkedPrefillMode::Sarathi => {
             let target = if n_decoding >= 8 { 128 } else { 256 };
             target.min(solo_chunk)
@@ -186,6 +192,15 @@ mod tests {
         assert_eq!(prefill_chunk_size(ChunkedPrefillMode::Sarathi, 2048, 512, 4), 256);
         assert_eq!(prefill_chunk_size(ChunkedPrefillMode::Sarathi, 2048, 512, 8), 128);
         assert_eq!(prefill_chunk_size(ChunkedPrefillMode::Auto, 2048, 512, 4), 512);
+    }
+
+    #[test]
+    fn cap512_only_limits_concurrent_chunks_and_respects_smaller_engine_limits() {
+        use ChunkedPrefillMode::Cap512;
+        assert_eq!(prefill_chunk_size(Cap512, 1024, 1024, 0), 1024);
+        assert_eq!(prefill_chunk_size(Cap512, 1024, 1024, 2), 512);
+        assert_eq!(prefill_chunk_size(Cap512, 1024, 256, 2), 256);
+        assert_eq!(prefill_chunk_size(Cap512, 128, 512, 1), 128);
     }
 
     #[test]
