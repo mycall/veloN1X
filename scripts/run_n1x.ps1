@@ -6,7 +6,7 @@ param(
     [ValidateNotNullOrEmpty()] [string] $ModelDir,
     [string] $ModelsRoot = (Join-Path $env:USERPROFILE 'models'),
     [ValidateRange(1, 65535)] [int] $Port = 9000,
-    [Parameter(ParameterSetName = 'Named')] [ValidateSet('Smoke','Benchmark','Concurrent')] [string] $Profile,
+    [Parameter(ParameterSetName = 'Named')] [ValidateSet('Coding','Smoke','Benchmark','Concurrent')] [string] $Profile,
     [Parameter(ParameterSetName = 'Named')] [switch] $DisableMtp,
     [Parameter(ParameterSetName = 'Named')] [switch] $DumpTokens,
     [Parameter(ParameterSetName = 'Named')] [switch] $FuseExpertGate,

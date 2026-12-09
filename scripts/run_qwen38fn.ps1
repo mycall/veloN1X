@@ -1,9 +1,9 @@
 [CmdletBinding(DefaultParameterSetName = 'Fused')]
 param(
-    [ValidateSet('Auto', 'Base', 'DotH')] [string] $Model = 'Base',
+    [ValidateSet('Auto', 'Base', 'DotH')] [string] $Model = 'Auto',
     [string] $ModelsRoot = (Join-Path $env:USERPROFILE 'models'),
     [ValidateRange(1, 65535)] [int] $Port = 9000,
-    [ValidateSet('Smoke','Benchmark','Concurrent')] [string] $Profile = 'Concurrent',
+    [ValidateSet('Coding','Smoke','Benchmark','Concurrent')] [string] $Profile = 'Coding',
     [switch] $DisableMtp,
     [switch] $DumpTokens,
     [Parameter(ParameterSetName = 'Fused')] [switch] $FuseExpertGate,
@@ -64,12 +64,15 @@ if ($Mode -eq 'Probe') {
     $params += '--probe-fp4l-gpu'
 } else {
     $params += @('--server','--host','127.0.0.1','--port',"$Port",'--ple-ram','ssd','--gpu-wait','block')
-    if ($Profile -eq 'Concurrent') {
+    if ($Profile -in 'Coding','Concurrent') {
         $packLanes = if ($Model -eq 'DotH' -and !$DisableMtp) { 'on' } else { 'off' }
         # The chat API uses the remaining context when the client omits its output budget.
         $params += @('--max-batch','4','--max-seq-len','65536','--prefix-cache','off',
             '--prefix-ckpt-mem-gb','0','--graph-precapture','on','--lane-pack',$packLanes,
             '--prefill-chunk','1024','--prefill-interleave','2')
+        if ($Profile -eq 'Coding' -and !($EngineArgs -match '^--chunked-prefill(=|$)')) {
+            $params += @('--chunked-prefill','cap512')
+        }
     } elseif ($Profile -eq 'Benchmark') {
         $params += @('--max-batch','3','--max-seq-len','65536','--max-tokens','512','--prefix-cache','on')
     } else {
