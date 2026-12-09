@@ -91,6 +91,9 @@ impl Exl3Scheduler {
         // (S-B9-CF-PACK4: the two clamps and the regime clamp below are `round_depth` — one
         // definition for this round and the packed arm's plan.)
         let (mut k_eff, kd) = self.round_depth(p, remaining, think_room);
+        // A solo fallback re-primes DF2 with one tap row per accepted draft
+        // plus the target token. Its staging buffer holds exactly one block.
+        let tap_draft_limit = if solo && self.df2.is_some() { crate::dflash2::block() - 1 } else { usize::MAX };
         // S-B9-REL-QSAREGIME: a verify (and its draft chain) runs ONE attention regime, chosen from
         // its last row, so a round that straddles the sparse switch would put its rows at/below the
         // switch on the sparse kernels — not the bits a plain decode of those positions has (AGENTS
@@ -103,7 +106,7 @@ impl Exl3Scheduler {
                 ONCE.call_once(|| crate::drprintln!("[exl3-serve] per-row attention regime: a speculative round at position {p} stops at the \
 sparse switch (depth {k_eff} -> {kd}; --qsa-row-regime 0 = rounds may straddle it)"));
             }
-            k_eff = kd;
+            k_eff = kd.min(tap_draft_limit);
         }
         // S-B9-REL-MTPREPROBE: a pending confirm forces ONE control round now (a fresh
         // plain sample at the CURRENT context) before an off may fire.
@@ -139,7 +142,7 @@ sparse switch (depth {k_eff} -> {kd}; --qsa-row-regime 0 = rounds may straddle i
             _ => k_eff,
         };
         let copy_prop = if !plain_step && copy_ok {
-            Self::copy_propose(self.copy_arm, self.lanes[s].as_mut(), k_copy, self.record.as_deref_mut())
+            Self::copy_propose(self.copy_arm, self.lanes[s].as_mut(), k_copy.min(tap_draft_limit), self.record.as_deref_mut())
         } else { None };
         // G2: stage this lane's sampler rows (verify rows 0..k, or row 0 of a plain step).
         // WP24: a sampled lane under --spec-sampling ratio stages real-q rows + the draft sampler
