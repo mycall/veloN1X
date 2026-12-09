@@ -91,7 +91,7 @@ On the 6,144-core N1X the 2,560 × 640 FP4 gate/up projection uses one outstandi
 
 In paired CUDA-event measurements, the single-row FP4 gate/up projection took about 20 µs versus 29 µs previously. At position 32K the paired-head ring took about 0.55 ms versus 1.4 ms. The device probes compared output bytes, including causal and noncausal attention on both sides of the ring wrap. These timings cover individual kernels.
 
-A four-lane Coding server handled one 2,561-token coding prompt at a time with zero cached tokens and generated 128 tokens per request. After one warm-up, old/new wall times were 4.252/4.081 s and 4.312/4.110 s. All three generated ID traces matched. Both servers reported 102 DFlash2 rounds and 252 accepted tokens across the three requests. This short smoke used one greedy prompt, with the old binary run first.
+The earlier four-lane Coding preset handled one 2,561-token coding prompt at a time with zero cached tokens and generated 128 tokens per request. After one warm-up, old/new wall times were 4.252/4.081 s and 4.312/4.110 s. All three generated ID traces matched. Both servers reported 102 DFlash2 rounds and 252 accepted tokens across the three requests. This short smoke used one greedy prompt, with the old binary run first.
 
 ## Capacity and recall at the 8 GB setting
 
