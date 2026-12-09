@@ -190,14 +190,18 @@ powershell -NoProfile -ExecutionPolicy RemoteSigned -File scripts/run_n1x.ps1
 
 To embed an offline-assembled FP4L image, build with `scripts\build_n1x.cmd build cubin`. The resulting executable also embeds PTX. Auto mode tries the cubin on compute capability 12.1 and falls back to PTX on a load error. A kernel build-ID mismatch is fatal. Use `-Fp4lImage cubin` or `-Fp4lImage ptx` with the launcher to verify each path. The offline receipt covers the stamped PTX bytes, assembler version, target and optimization flags, and checks the assembled image's SHA-256 before reuse. The default build uses PTX. [Build](../build.rs) · [Runtime loader](../src/exl3_forward/fp4l_fwd/mod.rs)
 
-With no arguments, the launcher selects the DotH pack when its bundled MTP sidecar is installed and otherwise selects Base for plain decode. It serves the concurrent profile on `127.0.0.1:9000` with four lanes, a configured 65,536-token window per lane and a 512-token generation limit. DotH enables packed speculative verification and graph precapture. Use `-Profile Smoke` for one lane, a 4,096-token window and a 128-token generation limit.
+With both local packs and the Flash-Next draft installed, `.\scripts\run_n1x.ps1` selects DotH, Concurrent and DFlash2. It serves four lanes on `127.0.0.1:9000` with a configured 65,536-token window per lane, a 512-token generation limit, packed speculative verification and graph precapture. If the external draft is absent it uses bundled DotH MTP. If the DotH sidecar is absent it selects Base for plain decode.
+
+`.\scripts\run_qwen38fn.ps1` defaults to the exact `Qwen3.8-Flash-Next-FP4-Local` directory with four lanes and plain decode. For bundled MTP alone, use `.\scripts\run_n1x.ps1 -Model DotH`. Use `-Profile Smoke` for one lane, a 4,096-token window and a 128-token generation limit.
+
+For another engine-supported model, use `.\scripts\run_n1x.ps1 -ModelDir 'D:\models\my-model'` or `-Model 'my-model' -ModelsRoot 'D:\models'`. This path passes the directory to the native engine and leaves model-specific options at engine defaults. To set native options, pass a PowerShell array such as `-EngineArgs @('--max-batch','1','--max-seq-len','4096')`. Windows serving support depends on the engine's loader for that pack.
 
 Use `-Model Base` for explicit plain decode or `-Model DotH -DisableMtp` for a plain control on the DotH pack. Both packs use SSD reads for the 26.822 GiB n-gram table. The 21 indexed shard files occupy 95.174 GiB in each pack. The DotH sidecar adds 843,843,256 bytes (SHA-256 `3e268ee64627bde096323810914e75e1fafc64a0308ecc1e4f2d0b3a998baa25`). Stop the foreground server with Ctrl+C before switching configurations.
 
-To use the external `Qwen3.8-Flash-Next-DFlash2` draft, pass `-DFlash2` with either target pack. The switch selects the one-lane Smoke profile unless you set `-Profile` explicitly.
+To explicitly select the external `Qwen3.8-Flash-Next-DFlash2` draft, pass `-DFlash2` with either target pack. DotH defaults to Concurrent. Base with DFlash2 defaults to its qualified one-lane Smoke profile unless you set `-Profile` explicitly.
 
 ```powershell
-.\scripts\run_n1x.ps1 -Model DotH -DFlash2
+.\scripts\run_n1x.ps1 -Model DotH -DFlash2 -Profile Smoke
 .\scripts\run_n1x.ps1 -Model Base -DFlash2
 ```
 
