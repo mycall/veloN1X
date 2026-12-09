@@ -190,7 +190,7 @@ powershell -NoProfile -ExecutionPolicy RemoteSigned -File scripts/run_n1x.ps1
 
 To embed an offline-assembled FP4L image, build with `scripts\build_n1x.cmd build cubin`. The resulting executable also embeds PTX. Auto mode tries the cubin on compute capability 12.1 and falls back to PTX on a load error. A kernel build-ID mismatch is fatal. Use `-Fp4lImage cubin` or `-Fp4lImage ptx` with the launcher to verify each path. The offline receipt covers the stamped PTX bytes, assembler version, target and optimization flags, and checks the assembled image's SHA-256 before reuse. The default build uses PTX. [Build](../build.rs) · [Runtime loader](../src/exl3_forward/fp4l_fwd/mod.rs)
 
-With both local packs and the Flash-Next draft installed, `.\scripts\run_n1x.ps1` selects DotH, the Coding profile and DFlash2. It serves one active request on `127.0.0.1:9000` with the native 262,144-token window. Additional requests queue. If the external draft is absent it uses bundled DotH MTP. If the DotH sidecar is absent it selects Base for plain decode.
+With both local packs and the Flash-Next draft installed, `.\scripts\run_n1x.ps1` selects DotH, the Coding profile and DFlash2. It listens on `127.0.0.1:9000` and advertises the native 262,144-token window to every chat. The Coding profile uses up to eight active lanes sharing an 8 GB physical KV pool. A 15% admission reserve protects active decodes under pressure. See [N1X context runs](N1X_CONTEXT_LIMITS.md#coding-cache-footprint-and-follow-up-reuse) for measured throughput and memory use. If the external draft is absent it uses bundled DotH MTP. If the DotH sidecar is absent it selects Base for plain decode.
 
 `.\scripts\run_qwen38fn.ps1` is the everyday Flash-Next launcher. With the local packs installed it selects DotH and DFlash2 automatically. Its Coding profile uses 1,024-token prefill chunks. Use `-Profile Concurrent` for four 65,536-token lanes or `-Model Base` for the plain FP4-Local pack. In both profiles, chat requests that omit an output limit can generate until the model stops or the remaining context fills. Clients can set `max_completion_tokens` for a shorter answer. The local Flash-Next template defaults to xhigh reasoning and the pack supplies temperature 1, top-p 0.95 and top-k 20. For bundled MTP alone, use `.\scripts\run_n1x.ps1 -Model DotH`. Use `-Profile Smoke` for one lane, a 4,096-token window and a 128-token generation limit.
 
@@ -198,7 +198,7 @@ For another engine-supported model, use `.\scripts\run_n1x.ps1 -ModelDir 'D:\mod
 
 Use `-Model Base` for explicit plain decode or `-Model DotH -DisableMtp` for a plain control on the DotH pack. Both packs use SSD reads for the 26.822 GiB n-gram table. The 21 indexed shard files occupy 95.174 GiB in each pack. The DotH sidecar adds 843,843,256 bytes (SHA-256 `3e268ee64627bde096323810914e75e1fafc64a0308ecc1e4f2d0b3a998baa25`). Stop the foreground server with Ctrl+C before switching configurations.
 
-To explicitly select the external `Qwen3.8-Flash-Next-DFlash2` draft, pass `-DFlash2` with either target pack. DotH defaults to Concurrent. Base with DFlash2 defaults to its qualified one-lane Smoke profile unless you set `-Profile` explicitly.
+To explicitly select the external `Qwen3.8-Flash-Next-DFlash2` draft, pass `-DFlash2` with either target pack. DotH uses the Coding profile by default. Base with DFlash2 defaults to its qualified one-lane Smoke profile unless you set `-Profile` explicitly.
 
 ```powershell
 .\scripts\run_n1x.ps1 -Model DotH -DFlash2 -Profile Smoke

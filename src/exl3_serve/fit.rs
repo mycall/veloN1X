@@ -9,8 +9,18 @@ pub struct FitParts {
     pub weights: u64,  // device weights on this rank (model shards / world + the vision tower on the head)
     pub table: u64,    // the PLE n-gram table (host RAM when RAM-resident)
     pub per_lane: u64, // one lane: KV + indexer keys + MTP-head KV over max_pos, + its recurrent state (x1.15)
+    pub recurrent: u64, // recurrent state outside the shared position planes, including the same margin
     pub fixed: u64,    // scratch, prefill scratch, graphs, vendor workspaces, prefix-checkpoint cap
     pub floor: u64,    // the memory watchdog's floor (--mem-watchdog-gb)
+}
+
+impl FitParts {
+    pub(crate) fn lazy_lane_bytes(self, lanes: usize) -> Option<u64> {
+        if crate::kv_vmm::mode_from_opts() != Some(crate::kv_vmm::Mode::Lazy) { return None; }
+        let bytes = crate::kv_vmm::pool_bytes_from_opts()?;
+        let page = crate::kv_vmm::PAGE;
+        Some((bytes.div_ceil(page) * page) as u64 + self.recurrent.max(300_000_000) * lanes as u64)
+    }
 }
 
 /// What a configuration needs and whether it fits: Ok(table_in_ram_possible) or Err(the refusal text).
@@ -18,10 +28,7 @@ pub fn fit_plan(p: FitParts, lanes: usize, avail: u64, mode: &str, max_pos: usiz
     let gb = |b: u64| b as f64 / 1e9;
     // KVPOOL (fork): with a lazy shared pool of a set size the lanes cost the POOL, not lanes x a full window
     // (+ ~0.3 GB a lane: its floor rows and the pages that straddle segment edges). Unset = the stock plan.
-    let pool = match (crate::kv_vmm::mode_from_opts(), crate::kv_vmm::pool_bytes_from_opts()) {
-        (Some(crate::kv_vmm::Mode::Lazy), Some(b)) => Some(b as u64 + 300_000_000 * lanes as u64),
-        _ => None,
-    };
+    let pool = p.lazy_lane_bytes(lanes);
     let lanes_bytes = pool.unwrap_or(p.per_lane * lanes as u64);
     let base = p.weights + p.fixed + lanes_bytes + p.floor;
     let with_table = base + p.table;
@@ -237,5 +244,5 @@ pub fn fit_parts(model_dir: &str, max_pos: usize, world: usize, head: bool, kv_b
     // posture ("lower is good"); the watchdog keeps its own floor as the last resort below that.
     let watch_gb: f64 = crate::opts::var(crate::opt!("mem-watchdog-gb")).ok().and_then(|v| v.parse().ok()).unwrap_or(5.0);
     let floor_gb = watch_gb.max(crate::opts::var(crate::opt!("fit-floor-gb")).ok().and_then(|v| v.parse().ok()).unwrap_or(20.0));
-    Some(FitParts { weights, table, per_lane, fixed, floor: (floor_gb * 1e9) as u64 })
+    Some(FitParts { weights, table, per_lane, recurrent: (state as f64 * 1.15) as u64, fixed, floor: (floor_gb * 1e9) as u64 })
 }

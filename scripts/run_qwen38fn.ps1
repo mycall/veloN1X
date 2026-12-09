@@ -66,12 +66,19 @@ if ($Mode -eq 'Probe') {
     $params += @('--server','--host','127.0.0.1','--port',"$Port",'--ple-ram','ssd','--gpu-wait','block')
     if ($Profile -in 'Coding','Concurrent') {
         $coding = $Profile -eq 'Coding'
-        $laneCount = if ($coding) { '1' } else { '4' }
         $context = if ($coding) { '262144' } else { '65536' }
-        $packLanes = if (!$coding -and $Model -eq 'DotH' -and !$DisableMtp) { 'on' } else { 'off' }
+        $packLanes = if ($Model -eq 'DotH' -and !$DisableMtp) { 'on' } else { 'off' }
         # The chat API uses the remaining context when the client omits its output budget.
         if (!($EngineArgs -match '^--max-seq-len(=|$)')) { $params += @('--max-seq-len',$context) }
-        $params += @('--max-batch',$laneCount,'--prefix-ckpt-mem-gb','0','--graph-precapture','on','--lane-pack',$packLanes,
+        $lanes = if ($coding) { '8' } else { '4' }
+        if (!($EngineArgs -match '^--max-batch(=|$)')) { $params += @('--max-batch',$lanes) }
+        if (!($EngineArgs -match '^--lane-pack(=|$)')) { $params += @('--lane-pack',$packLanes) }
+        if ($coding) {
+            if (!($EngineArgs -match '^--kv-pool(=|$)')) { $params += @('--kv-pool','lazy') }
+            if (!($EngineArgs -match '^--kv-pool-gb(=|$)')) { $params += @('--kv-pool-gb','8') }
+            if (!($EngineArgs -match '^--kv-pool-reserve-pct(=|$)')) { $params += @('--kv-pool-reserve-pct','15') }
+        }
+        $params += @('--prefix-ckpt-mem-gb','0','--graph-precapture','on',
             '--prefill-chunk','1024','--prefill-interleave','2')
         if (!($EngineArgs -match '^--prefix-cache(=|$)')) {
             $params += @('--prefix-cache','off')

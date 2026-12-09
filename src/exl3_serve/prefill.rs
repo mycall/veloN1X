@@ -140,11 +140,19 @@ impl Exl3Scheduler {
         if let Some(a) = self.turn.as_mut() { a.toks[v] = None; a.pending[v] = None; } // TURNRESUME: ditto for the kept next-turn state
         self.model.vmm_truncate(v, 0)?;
         crate::kv_vmm::EVICTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        crate::drprintln!("[kv-vmm] pool full: evicted idle slot {v} ({rows} rows mapped, {} cached tokens{}) in {:.2} s",
+        crate::drprintln!("[kv-vmm] pool pressure: evicted idle slot {v} ({rows} rows mapped, {} cached tokens{}) in {:.2} s",
                           cached.as_ref().map_or(0, |c| c.len()),
                           if cached.is_some() && self.spill.is_some() { ", offered to the SSD spill tier" } else { "" },
                           t0.elapsed().as_secs_f64());
         self.publish_kv();
+        Ok(true)
+    }
+
+    /// Reclaim only idle KV, protecting the lane being admitted and any active prefill.
+    pub(super) fn vmm_reclaim_to(&mut self, target: usize, keep: &[usize]) -> Result<bool> {
+        while self.model.vmm_free_pages().is_some_and(|free| free < target) {
+            if !self.vmm_evict_idle(keep)? { return Ok(false); }
+        }
         Ok(true)
     }
 

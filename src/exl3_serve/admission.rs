@@ -161,6 +161,23 @@ impl Exl3Scheduler {
             .or_else(|| free.first().copied())
     }
 
+    fn wait_for_kv(&mut self, req: BatchRequest) {
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // one line per 10 s
+        static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let now_s = T0.get_or_init(std::time::Instant::now).elapsed().as_secs();
+        if now_s >= SAID.load(std::sync::atomic::Ordering::Relaxed) {
+            SAID.store(now_s + 10, std::sync::atomic::Ordering::Relaxed);
+            crate::drprintln!("[kv-vmm] shared KV page pressure; a {}-token request waits for a running lane to finish", req.prompt.len());
+        }
+        // count each waiting request once (it is retried after every decode round)
+        static LAST: std::sync::Mutex<Option<(std::time::Instant, usize)>> = std::sync::Mutex::new(None);
+        let me = (req.received_at, req.prompt.len());
+        let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+        if *last != Some(me) { *last = Some(me); crate::kv_vmm::WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+        drop(last);
+        self.vmm_wait = Some(req);
+    }
+
     fn admit_req(&mut self, mut req: BatchRequest, scoped: Option<(&[usize], crate::lane_reserve::Kind)>) {
         let t_admit = std::time::Instant::now();
         // prefix cache: prefer the free lane whose snapshot is the longest prefix of this prompt,
@@ -210,6 +227,22 @@ impl Exl3Scheduler {
             let _ = req.tx.send(TokEvent::Finish { reason: "error: empty prompt".into() });
             return;
         }
+        if self.tp.is_none() && self.model.vmm_lazy() && self.lanes.iter().any(Option::is_some) {
+            let reserve = crate::kv_vmm::reserve_pages();
+            if reserve > 0 {
+                let room = self.model.vmm_pages_needed(free, self.gate_rows(req.prompt.len()))
+                    .and_then(|need| if need == 0 { Ok(true) } else { self.vmm_reclaim_to(need + reserve, &[free]) });
+                match room {
+                    Ok(true) => {}
+                    Ok(false) => { self.wait_for_kv(req); return; }
+                    Err(e) => {
+                        let _ = req.tx.send(TokEvent::Finish { reason: format!("error: shared KV admission failed: {e:#}") });
+                        self.fatal = Some(format!("{e:#}"));
+                        return;
+                    }
+                }
+            }
+        }
         let mut max_new = req.max_new.min(self.model.max_pos().saturating_sub(req.prompt.len() + 1));
         // VIS-2: an image request arms the slot's 3-axis RoPE map and the prefill splice; every other
         // request puts the slot back on plain text RoPE (a previous image request may have armed it).
@@ -257,20 +290,7 @@ impl Exl3Scheduler {
                 // ran yet: it waits at the head of the queue and is admitted again after the next decode round.
                 if crate::kv_vmm::is_exhausted(&e) && self.tp.is_none() && req.image_spans.is_empty()
                     && self.lanes.iter().any(|l| l.is_some()) {
-                    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); // one line per 10 s
-                    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-                    let now_s = T0.get_or_init(std::time::Instant::now).elapsed().as_secs();
-                    if now_s >= SAID.load(std::sync::atomic::Ordering::Relaxed) {
-                        SAID.store(now_s + 10, std::sync::atomic::Ordering::Relaxed);
-                        crate::drprintln!("[kv-vmm] the shared KV pool is full; a {}-token request waits for a running lane to finish", req.prompt.len());
-                    }
-                    // count each waiting request once (it is retried after every decode round)
-                    static LAST: std::sync::Mutex<Option<(std::time::Instant, usize)>> = std::sync::Mutex::new(None);
-                    let me = (req.received_at, req.prompt.len());
-                    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
-                    if *last != Some(me) { *last = Some(me); crate::kv_vmm::WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
-                    drop(last);
-                    self.vmm_wait = Some(req);
+                    self.wait_for_kv(req);
                     return;
                 }
                 crate::reprintln!("[exl3-serve] prefill failed (slot {free}): {e:#}");

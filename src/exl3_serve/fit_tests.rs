@@ -6,7 +6,7 @@
 
     #[test]
     fn fit_plan_refuses_with_the_arithmetic_and_the_way_out() {
-        let p = FitParts { weights: 53 * G, table: 33 * G, per_lane: 3 * G, fixed: 19 * G, floor: 5 * G };
+        let p = FitParts { weights: 53 * G, table: 33 * G, per_lane: 3 * G, recurrent: 0, fixed: 19 * G, floor: 5 * G };
         // 1 lane: fits with the table in RAM.
         assert_eq!(fit_plan(p, 1, 124 * G, "auto", 131072), Ok(true));
         // 8 lanes: fits only on SSD; auto serves it, ram is refused and told to use ssd.
@@ -33,7 +33,7 @@
         const G: u64 = 1_000_000_000;
         // per-lane KV linear in max_pos: 5.61 GB at 262,145 (the issue-#26 4bpw pack at TP = 1, .11, 2026-11-07)
         let parts_at = |mp: usize| Some(FitParts { weights: 69_900_000_000, table: 39 * G,
-            per_lane: (5_610_000_000f64 * mp as f64 / 262_145.0) as u64, fixed: 19_300_000_000, floor: 20 * G });
+            per_lane: (5_610_000_000f64 * mp as f64 / 262_145.0) as u64, recurrent: 0, fixed: 19_300_000_000, floor: 20 * G });
         let avail = 111_200_000_000;
         let ctx = fit_max_ctx(262_144, 1, avail, "auto", &parts_at).expect("a shorter context fits");
         assert_eq!(ctx % 1024, 0);
@@ -53,7 +53,7 @@
         use super::fit_max_lanes;
         // The .12 2026-10-21 boot: weights 53.2, working 19.3, floor 5.0, per-lane 5.61 at 262145.
         let p = FitParts { weights: 53_200_000_000, table: 33_000_000_000, per_lane: 5_610_000_000,
-                           fixed: 19_300_000_000, floor: 5_000_000_000 };
+                           recurrent: 0, fixed: 19_300_000_000, floor: 5_000_000_000 };
         assert_eq!(fit_max_lanes(p, 16, 125_500_000_000, "auto", 262145), Some(8),
                    "the refused boot clamps to the 8 lanes that fit (9 lanes = 127.5 GB > 125.5)");
         // A generous box: nothing is clamped away, the table fits in RAM.

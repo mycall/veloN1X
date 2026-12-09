@@ -172,6 +172,10 @@ impl Exl3Scheduler {
             // `all` shrinks as lanes end: a lane that just left the round must be evictable for the next
             // one, or its pages sit idle to the end of the step and later lanes end for want of them.
             let mut all = slots.clone();
+            let reserve = crate::kv_vmm::reserve_pages();
+            if reserve > 0 && !all.is_empty() {
+                self.vmm_reclaim_to(reserve, &all)?;
+            }
             let live: Vec<(usize, usize)> = slots.iter().filter_map(|&s| self.lanes[s].as_ref().map(|l| (s, l.pos + 1))).collect();
             let mut kept: Vec<(usize, usize)> = Vec::with_capacity(live.len());
             let mut ended: Vec<usize> = Vec::new();

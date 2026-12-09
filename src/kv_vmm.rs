@@ -106,6 +106,13 @@ pub static EVICTIONS: AtomicU64 = AtomicU64::new(0);
 pub static LENGTH_ENDS: AtomicU64 = AtomicU64::new(0);
 pub static WAITS: AtomicU64 = AtomicU64::new(0);
 
+pub fn reserve_pages() -> usize {
+    static PCT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let pct = *PCT.get_or_init(|| crate::opts::var(crate::opt!("kv-pool-reserve-pct")).ok()
+        .and_then(|v| v.parse().ok()).unwrap_or(0));
+    ((POOL_BYTES.load(Relaxed) as usize / PAGE) * pct).div_ceil(100)
+}
+
 /// `--kv-pool-gb` (decimal GB, like the boot fit message). None = size the pool to cover every plane.
 pub fn pool_bytes_from_opts() -> Option<usize> {
     crate::opts::var(crate::opt!("kv-pool-gb")).ok().and_then(|v| v.parse::<u64>().ok()).filter(|g| *g > 0).map(|g| g as f64)

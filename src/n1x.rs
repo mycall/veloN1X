@@ -82,7 +82,8 @@ pub fn check_fp4l_fit(dir: &str, parts: crate::exl3_serve::FitParts, lanes: usiz
     let host_room = b.host_available.min(b.commit_available);
     let sidecar = crate::fp4l::mtp_sidecar_in_dir(std::path::Path::new(dir))
         .map(std::fs::metadata).transpose()?.map_or(0, |m| m.len());
-    let gpu_need = parts.weights + parts.fixed + parts.per_lane * lanes as u64 + sidecar;
+    let lanes_bytes = parts.lazy_lane_bytes(lanes).unwrap_or(parts.per_lane * lanes as u64);
+    let gpu_need = parts.weights + parts.fixed + lanes_bytes + sidecar;
     // Keep allocator/desktop headroom in both budgets; they describe overlapping physical memory.
     let reserve = reserve_bytes();
     // LOCAL.CurrentUsage is process-local. Other processes can occupy the carveout too.
