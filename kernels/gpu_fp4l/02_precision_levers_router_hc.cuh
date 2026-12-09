@@ -984,13 +984,10 @@ extern "C" __global__ void xf_tr_combine(const float* __restrict__ part, __half*
 // probs — can pick differently among the -2 sentinels; both are degenerate.) Same launch as xq_router_topk: grid B,
 // block 256, dynamic smem (256 + ne + 512) * 4 B; k * (blockDim / 32) <= blockDim.
 // ------------------------------------------------------------------------------------------------
-extern "C" __global__ void xf_router_topk(int* __restrict__ ids, float* __restrict__ wts,
-                                          const float* __restrict__ logits, int ne, int k, int B) {
-    XF_PDL_ENTRY();
-    int b = blockIdx.x;
-    if (b >= B) return;
-    extern __shared__ float sm[];
-    int tid = threadIdx.x, bs = blockDim.x;
+template <bool DECODE_512>
+__device__ __forceinline__ void xf_router_select(int* __restrict__ ids, float* __restrict__ wts,
+        const float* __restrict__ logits, int ne, int k, float* sm) {
+    const int b = blockIdx.x, tid = threadIdx.x, bs = DECODE_512 ? 256 : blockDim.x;
     float* prob = sm + bs;
     int* cand_i = (int*)(sm + bs + ne);
     const float* lg = logits + (long long)b * ne;
@@ -1002,12 +999,27 @@ extern "C" __global__ void xf_router_topk(int* __restrict__ ids, float* __restri
     float gmax = sm[0];
     __syncthreads();
     float part = 0.0f;
-    for (int i = tid; i < ne; i += bs) part += __expf(lg[i] - gmax);
+    float ex0, ex1;
+    if constexpr (DECODE_512) {
+        // Two experts per thread. Reuse the same exponentials after the original
+        // ordered denominator reduction, including expf(NaN) on degenerate rows.
+        ex0 = __expf(lg[tid] - gmax);
+        ex1 = __expf(lg[tid + 256] - gmax);
+        part += ex0;
+        part += ex1;
+    } else {
+        for (int i = tid; i < ne; i += bs) part += __expf(lg[i] - gmax);
+    }
     sm[tid] = part; __syncthreads();
     for (int s2 = bs / 2; s2 > 0; s2 >>= 1) { if (tid < s2) sm[tid] += sm[tid + s2]; __syncthreads(); }
     float denom = sm[0];
     __syncthreads();   // every thread has read denom before sm[] is reused for the candidates
-    for (int i = tid; i < ne; i += bs) prob[i] = __expf(lg[i] - gmax) / denom;
+    if constexpr (DECODE_512) {
+        prob[tid] = ex0 / denom;
+        prob[tid + 256] = ex1 / denom;
+    } else {
+        for (int i = tid; i < ne; i += bs) prob[i] = __expf(lg[i] - gmax) / denom;
+    }
     __syncthreads();
     // ---- per-warp top-k of a contiguous slice (taken entries -> -2, as xq_router_topk marks its winners)
     const int w = tid >> 5, lane = tid & 31, nw = bs >> 5;
@@ -1033,6 +1045,8 @@ extern "C" __global__ void xf_router_topk(int* __restrict__ ids, float* __restri
     // ---- warp 0 merges the nw * k candidates with the same order; the renorm as xq_router_topk's thread 0
     if (w == 0) {
         const int nc = nw * k;
+        int my_id = 0;
+        float my_weight = 0.f;
         for (int j = 0; j < k; ++j) {
             float bv = -2.0f; int bi = ne, bp = -1;
             for (int c = lane; c < nc; c += 32) {
@@ -1046,19 +1060,43 @@ extern "C" __global__ void xf_router_topk(int* __restrict__ ids, float* __restri
                 const int op = __shfl_xor_sync(0xffffffffu, bp, off);
                 if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; bp = op; }
             }
-            if (lane == 0) {
+            if constexpr (DECODE_512) {
+                if (lane == j) {
+                    my_id = (bi < 0 || bi >= ne) ? 0 : bi;
+                    my_weight = bv;
+                }
+            } else if (lane == 0) {
                 ids[(long long)b * k + j] = (bi < 0 || bi >= ne) ? 0 : bi;
                 wts[(long long)b * k + j] = bv;
-                if (bp >= 0) cand_v[bp] = -2.0f;
             }
+            if (lane == 0 && bp >= 0) cand_v[bp] = -2.0f;
             __syncwarp();
         }
-        if (lane == 0) {
+        if constexpr (DECODE_512) {
+            // The winners are identical across the warp after the XOR reduction.
+            // Sum them in selection order, then publish the ten picks together.
+            float sum = 0.f;
+            #pragma unroll
+            for (int j = 0; j < 10; ++j) sum += __shfl_sync(0xffffffffu, my_weight, j);
+            if (lane < 10) {
+                ids[b * 10 + lane] = my_id;
+                wts[b * 10 + lane] = my_weight / sum;
+            }
+            __syncwarp(); // make all ten writes precede lane zero's arrival ticket
+        } else if (lane == 0) {
             float sum = 0.0f;
             for (int j = 0; j < k; j++) sum += wts[(long long)b * k + j];
             for (int j = 0; j < k; j++) wts[(long long)b * k + j] /= sum;
         }
     }
+}
+
+extern "C" __global__ void xf_router_topk(int* __restrict__ ids, float* __restrict__ wts,
+                                          const float* __restrict__ logits, int ne, int k, int B) {
+    XF_PDL_ENTRY();
+    if (static_cast<int>(blockIdx.x) >= B) return;
+    extern __shared__ float sm[];
+    xf_router_select<false>(ids, wts, logits, ne, k, sm);
 }
 
 // B32 -> row-major bf16 [N][K] (the DFlash2 drafter's head view, the probes' references). One thread = 8 u16.

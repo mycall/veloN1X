@@ -34,6 +34,17 @@ pub(crate) fn router_topk(l: &Launcher, ids: u64, wts: u64, logits: u64, ne: usi
               (ids, wts, logits, ne as i32, k as i32, b as i32))
 }
 
+/// Route the 512 stored-BF16 experts after logits projection, with ten picks per row.
+/// The last arriving CTA resets route_cnt for the next layer or captured graph replay.
+pub(crate) fn decode_router(l: &Launcher, sc: &mut Scratch, rows: usize) -> Result<()> {
+    xflaunch!(l, "xf_router_topk_route", (rows as u32, 1, 1), (256, 1, 1), 5120,
+              (&mut sc.ids, &mut sc.wts, &sc.logits_r, &mut sc.slotmap, &mut sc.idxmap, &mut sc.esel,
+               *sc.offs_d.device_ptr(), &mut sc.route_cnt, rows as i32))?;
+    static ANNOUNCE: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+    ANNOUNCE[(rows > 1) as usize].call_once(|| crate::reprintln!("[N1X] FP4L fused decode router dispatched xf_router_topk_route (rows={rows})"));
+    Ok(())
+}
+
 /// xq_hc_norm with fp32 norm weights. grid hc*b, block 1024, 4 KB smem.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hc_norm_f(l: &Launcher, out: u64, x: u64, w: &CudaSlice<f32>, h: usize, hcn: usize, b: usize, eps: f32) -> Result<()> {

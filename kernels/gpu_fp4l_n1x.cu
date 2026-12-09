@@ -1,6 +1,79 @@
 #include "gpu_fp4l.cu"
 #include <type_traits>
 
+// One 256-thread block selects ten of 512 experts for a decode row. The last
+// arriving block constructs the first-seen slot order and a token mask per slot.
+// The FP4L consumers address weights by idxmap and need no trellis word offsets.
+extern "C" __global__ __launch_bounds__(256) void xf_router_topk_route(
+        int* __restrict__ ids, float* __restrict__ wts, const float* __restrict__ logits,
+        int* __restrict__ slotmap, int* __restrict__ idxmap, int* __restrict__ esel,
+        unsigned* __restrict__ masks, unsigned* __restrict__ counter, int rows) {
+    XF_PDL_ENTRY();
+    extern __shared__ float sm[];
+    const int t = threadIdx.x, lane = t & 31;
+    xf_router_select<true>(ids, wts, logits, 512, 10, sm);
+    if (rows == 1) {
+        slotmap[t] = slotmap[t + 256] = -1;
+        __syncthreads();
+        if (t < 32) {
+            // Nonfinite logits can produce ten copies of expert zero.
+            const int e = t < 10 ? ids[t] : -1;
+            const unsigned peers = __match_any_sync(0xffffffffu, e);
+            const bool first = e >= 0 && t == __ffs(peers) - 1;
+            const unsigned unique = __ballot_sync(0xffffffffu, first);
+            if (first) {
+                const int slot = __popc(unique & ((1u << t) - 1u));
+                slotmap[e] = slot;
+                idxmap[slot] = e;
+                masks[slot] = 1;
+            }
+            if (t == 0) *esel = __popc(unique);
+        }
+        return;
+    }
+
+    __shared__ bool last;
+    if (t == 0) {
+        // Each ticket acquires its predecessor's published rows and releases
+        // them with its own. No block waits for another block to be scheduled.
+        cuda::atomic_ref<unsigned, cuda::thread_scope_device> arrivals(*counter);
+        last = arrivals.fetch_add(1, cuda::memory_order_acq_rel) == (unsigned)(rows - 1);
+        if (last) arrivals.store(0, cuda::memory_order_relaxed);
+    }
+    __syncthreads();
+    if (!last) return;
+    // Reuse the top-k shared buffer. The first rank and OR of row bits are
+    // independent of the order in which threads (or blocks above) ran.
+    int* first_rank = reinterpret_cast<int*>(sm);
+    unsigned* row_bits = reinterpret_cast<unsigned*>(first_rank + 512);
+    int* warp_counts = reinterpret_cast<int*>(row_bits + 512);
+    first_rank[t] = first_rank[t + 256] = 160;
+    row_bits[t] = row_bits[t + 256] = 0;
+    slotmap[t] = slotmap[t + 256] = -1;
+    __syncthreads();
+    const int e = t < rows * 10 ? __ldcg(ids + t) : -1;
+    const bool valid = (unsigned)e < 512;
+    if (valid) {
+        atomicMin(first_rank + e, t);
+        atomicOr(row_bits + e, 1u << (t / 10));
+    }
+    __syncthreads();
+    const bool first = valid && first_rank[e] == t;
+    const unsigned unique = __ballot_sync(0xffffffffu, first);
+    const int warp = t >> 5;
+    if (lane == 0) warp_counts[warp] = __popc(unique);
+    __syncthreads();
+    int prefix = 0;
+    for (int w = 0; w < warp; ++w) prefix += warp_counts[w];
+    if (first) {
+        const int slot = prefix + __popc(unique & ((1u << lane) - 1u));
+        slotmap[e] = slot;
+        idxmap[slot] = e;
+        masks[slot] = row_bits[e];
+    }
+    if (t == 255) *esel = prefix + __popc(unique);
+}
+
 // Single-GPU path. Compute exactly the sigmoid formerly reconstructed by the
 // channel reduction, including its 2^-48 low bit and fminf's NaN treatment.
 extern "C" __global__ void xf_sg_scalar(float* __restrict__ gate, const uint16_t* __restrict__ sg,

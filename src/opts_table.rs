@@ -327,6 +327,9 @@ pub const REG: &[Opt] = &[
     Opt { flag: "n1x-scalar-shared-gate", env: "", ty: Ty::Bool, def: "on", cat: Cat::Exl3, scope: Scope::Local, vis: Vis::Adv,
           help: "Compute the stored BF16 shared-expert gate once per row for single-GPU FP4-Local prefill, decode and verification. Set off to use the FP16 channel combine." },
     #[cfg(all(windows, target_arch = "aarch64"))]
+    Opt { flag: "n1x-fuse-decode-router", env: "", ty: Ty::Bool, def: "on", cat: Cat::Exl3, scope: Scope::Local, vis: Vis::Adv,
+          help: "Fuse stored-BF16 top-10 selection, expert-slot assignment and token masks for native single-GPU CC 12.1 decode and verification. Set off to run top-k and routing separately." },
+    #[cfg(all(windows, target_arch = "aarch64"))]
     Opt { flag: "n1x-mask-expert-down", env: "", ty: Ty::Bool, def: "on", cat: Cat::Exl3, scope: Scope::Local, vis: Vis::Adv,
           help: "Only store routed rows of the NVFP4 down projection in multi-row decode or verification with fused gate/up and top-10 routing." },
     #[cfg(all(windows, target_arch = "aarch64"))]

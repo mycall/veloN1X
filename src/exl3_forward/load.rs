@@ -2098,6 +2098,12 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
 
         // FP4L: the precision context + ONE boot line naming every lever's resolved value (the A/B the owner
         // decides the defaults from reads it; /metrics velogb10_fp4l_precision carries the same values)
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        let n1x_cc121 = {
+            use cudarc::driver::sys::CUdevice_attribute::*;
+            fxp.is_some() && matches!(dev.attribute(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR), Ok(12))
+                && matches!(dev.attribute(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR), Ok(1))
+        };
         let fxc = if fxp.is_some() {
             let hc_cap = if fx_plain && cfg.hc_lowrank > 0 { fp4l_fwd::xf_co_residency(&dev, "xf_hc_fuse_b32") } else { 0 };
             let kv = kv_fmt_name(kv_fmt);
@@ -2113,18 +2119,22 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                              } else { "" });
             crate::metrics::fp4l_precision(fx_plain, fx_norms, lm_head.fx.as_deref().map_or("?", |f| f.kind()),
                                            fp4l_fwd::draft_head_mode(), !fp4l_fwd::prefill_dense_lt());
-            Some(fp4l_fwd::FxCtx { plain: fx_plain, norms: fx_norms, hc_cap })
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            let n1x_decode_router = {
+                let option = crate::opt!("n1x-fuse-decode-router");
+                n1x_cc121 && fx_plain && tp_state.is_none() && cfg.num_experts == 512 && cfg.num_experts_per_tok == 10
+                    && crate::opts::is_on_value(crate::opts::get(option).as_deref().unwrap_or(option.def().def))
+            };
+            Some(fp4l_fwd::FxCtx { plain: fx_plain, norms: fx_norms, hc_cap,
+                                   #[cfg(all(windows, target_arch = "aarch64"))] n1x_decode_router })
         } else { None };
 
         #[cfg(all(windows, target_arch = "aarch64"))]
         let n1x_prefill_pair = {
-            use cudarc::driver::sys::CUdevice_attribute::*;
             let option = crate::opt!("n1x-prefill-pair");
             let doth = fx_side.as_ref().and_then(|s| std::path::Path::new(&s.path).file_name())
                 .and_then(|s| s.to_str()).is_some_and(|name| name.starts_with("mtp-doth-"));
-            doth && crate::opts::is_on_value(crate::opts::get(option).as_deref().unwrap_or(option.def().def))
-                && matches!(dev.attribute(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR), Ok(12))
-                && matches!(dev.attribute(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR), Ok(1))
+            n1x_cc121 && doth && crate::opts::is_on_value(crate::opts::get(option).as_deref().unwrap_or(option.def().def))
         };
         let model = Arc::new(FwdModel {
             tc,

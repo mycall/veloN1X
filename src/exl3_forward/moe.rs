@@ -186,11 +186,9 @@ impl FwdModel {
             static R16_SMO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *R16_SMO.get_or_init(|| r16_smem_optin(&self.dev, "xq_router_fold_c_r16", RFC_SMEM_R16 as i32))
         };
-        // FP4L --fp4l-plain exact (router_bf): the router weight holds the stored bf16 bits, which only the
-        // stored-bf16 GEMM reads, so the fused / folded f16 router kernels never take it (the legacy chain below:
-        // exact GEMM -> xq_router_topk -> xq_moe_route [-> the EP rebuild], every width, every rank)
-        let fused_ok = rks == 64 && ne % 4 == 0 && h % 64 == 0 && (h / 64) % 8 == 0
-            && topk <= 16 && tune::get(&T_ROUTER_FUSED, &l.cx()) != 0 && !moe.router_bf;
+        // Stored-BF16 logits always come from bf_gemm. The FP16 folds read a different weight format.
+        let fused_ok = !moe.router_bf && rks == 64 && ne % 4 == 0 && h % 64 == 0 && (h / 64) % 8 == 0
+            && topk <= 16 && tune::get(&T_ROUTER_FUSED, &l.cx()) != 0;
         // WP10: routing fold — xq_router_fused + xq_router_topk_route in ONE launch (the last GEMV block
         // runs softmax / top-k / renorm / route), bit-identical. Default ON; --wp10-off=1 = the
         // S-A3-z two-kernel path. With ROUTER_XCHECK the fold is diffed against the ks path;
@@ -205,6 +203,12 @@ impl FwdModel {
         // serves any m — the r16 fold is still cross-checked at 9..16 rows.
         let rxc_flag = crate::opts::var(crate::opt!("exl3-router-xcheck")).is_ok();
         let fxc_flag = crate::opts::var(crate::opt!("wp10-xcheck")).is_ok() && m <= 8;
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        let n1x_route = moe.router_bf && moe.fx.is_some() && moe.ep.is_none() && (1..=16).contains(&m)
+            && self.fxc.as_ref().is_some_and(|ctx| ctx.n1x_decode_router) && !rxc_flag && !fxc_flag
+            && tune::get(&T_ROUTER_FUSED, &l.cx()) != 0;
+        #[cfg(not(all(windows, target_arch = "aarch64")))]
+        let n1x_route = false;
         let entry = router_entry(m, moe.ep.is_some(), coal, xtp::route_fold_on(), r16,
                                  fused_ok, fold_ok, topk_cap, false, wp10_gemv_remap(),
                                  rxc_flag || fxc_flag);
@@ -217,7 +221,9 @@ impl FwdModel {
             // S-B9-CF-R16B: the receipt's router half must name the TRUE entry — at m > 8
             // this legacy ks chain is what serves the width whenever the fold does not take
             // (flag off / wp10 off / m*topk > 160), so record it like the fold site does.
-            r16_set_router("legacy ks chain (xq_router_ks+combine+topk+moe_route)");
+            r16_set_router(if n1x_route { "xf_router_topk_route (stored-BF16 logits)" }
+                           else if moe.router_bf { "xf_router_topk+xq_moe_route (stored-BF16 logits)" }
+                           else { "legacy ks chain (xq_router_ks+combine+topk+moe_route)" });
         }
         if moe.router_bf {
             // FP4L: the router logits from the stored bf16 weight (fp32 out, split-K fixup; batch-invariant)
@@ -237,21 +243,19 @@ impl FwdModel {
         xqlaunch!(l, "xq_gemm_f16_f32_v", (((ne as u32) + 255) / 256, m as u32, 1), (256, 1, 1), 0,
                  (&mut sc.logits_r, &moe.router, &sc.x, m as i32, ne as i32, h as i32))?;
         }
-        if moe.router_bf {
-            // FP4L: the same softmax / top-k / renorm with a faster exact selection (xf_router_topk)
-            fp4l_fwd::router_topk(l, *sc.ids.device_ptr() as u64, *sc.wts.device_ptr() as u64, *sc.logits_r.device_ptr() as u64,
-                                  ne, topk, m)?;
+        if n1x_route {
+            fp4l_fwd::decode_router(l, sc, m)?;
         } else {
-        xqlaunch!(l, "xq_router_topk", (m as u32, 1, 1), (256, 1, 1), ((256 + ne + 512) * 4) as u32,
-                 (&mut sc.ids, &mut sc.wts, &sc.logits_r, ne as i32, topk as i32, m as i32))?;
+            if moe.router_bf {
+                fp4l_fwd::router_topk(l, *sc.ids.device_ptr(), *sc.wts.device_ptr(), *sc.logits_r.device_ptr(), ne, topk, m)?;
+            } else {
+                xqlaunch!(l, "xq_router_topk", (m as u32, 1, 1), (256, 1, 1), ((256 + ne + 512) * 4) as u32,
+                          (&mut sc.ids, &mut sc.wts, &sc.logits_r, ne as i32, topk as i32, m as i32))?;
+            }
+            xqlaunch!(l, "xq_moe_route", (1, 1, 1), (256, 1, 1), 0,
+                      (&sc.ids, m as i32, topk as i32, ne as i32, &mut sc.slotmap, &mut sc.idxmap,
+                       &mut sc.esel, &mut sc.offs_gu, &mut sc.offs_d, moe.gu_words, moe.d_words))?;
         }
-        // S-A3-f Item 2: device-side routing — the dedup/slotmap/offset build the host
-        // used to do after a sync+dtoh (first-seen over ids row-major, identical
-        // semantics), now one kernel. No host round-trip; consumer grids are PADDED to
-        // the topk cap and early-exit on the device count.
-        xqlaunch!(l, "xq_moe_route", (1, 1, 1), (256, 1, 1), 0,
-                 (&sc.ids, m as i32, topk as i32, ne as i32, &mut sc.slotmap, &mut sc.idxmap,
-                  &mut sc.esel, &mut sc.offs_gu, &mut sc.offs_d, moe.gu_words, moe.d_words))?;
         }
         if fused && m <= 8 && (!fold || fxc) {
             let snap = if rxc {
@@ -436,9 +440,10 @@ impl FwdModel {
             let sm_h = self.dtoh(&sc.slotmap)?;
             let ix_h = self.dtoh(&sc.idxmap)?;
             let es_h = self.dtoh(&sc.esel)?;
-            let mut uniq: Vec<i32> = Vec::with_capacity(ids_h.len());
+            let live_ids = &ids_h[..m * topk];
+            let mut uniq: Vec<i32> = Vec::with_capacity(live_ids.len());
             let mut slotmap_ref = vec![-1i32; ne];
-            for e in &ids_h {
+            for e in live_ids {
                 let ei = *e as usize;
                 if ei < ne && slotmap_ref[ei] == -1 {
                     slotmap_ref[ei] = uniq.len() as i32;
@@ -492,7 +497,7 @@ impl FwdModel {
         if let Some(fx) = fx_moe {
             // Each row routes to topk experts. The scratch also serves wider graph shapes.
             let slots = (m * topk).min(ne).min(sc.idxmap.len());
-            fp4l_fwd::moe_experts_decode(l, sc, fx, h, mi, m, slots, topk == 10 && moe.ep.is_none() && self.tp.is_none())?;
+            fp4l_fwd::moe_experts_decode(l, sc, fx, h, mi, m, slots, topk == 10 && moe.ep.is_none() && self.tp.is_none(), n1x_route)?;
         }
         let (wp20, rung1_sel) = if fx_moe.is_some() { (None, false) }
                                 else { self.wp20_select(l, sc, m, emax as usize, moe_coop, moe.bits) };

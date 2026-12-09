@@ -6,6 +6,8 @@ use super::*;
 #[cfg(all(windows, target_arch = "aarch64"))]
 mod routing;
 #[cfg(all(windows, target_arch = "aarch64"))]
+mod decode_router;
+#[cfg(all(windows, target_arch = "aarch64"))]
 mod scalar_gate;
 #[cfg(all(windows, target_arch = "aarch64"))]
 mod lt_warmup;
@@ -566,6 +568,10 @@ pub fn probe_gpu(dir: &str) -> Result<()> {
                 dev.synchronize()?;
                 let got: Vec<f32> = if f32out { dev.dtoh_sync_copy(&yf)? }
                                     else { dev.dtoh_sync_copy(&y16)?.iter().map(|&b| half::f16::from_bits(b).to_f32()).collect() };
+                #[cfg(all(windows, target_arch = "aarch64"))]
+                if f32out && n == 512 && m == 16 {
+                    decode_router::check(&dev, &l, &got)?;
+                }
                 let (mut d2, mut w2) = (0f64, 0f64);
                 for (g, w) in got.iter().zip(&want[..m * n]) { d2 += (*g as f64 - w).powi(2); w2 += w * w; }
                 worst = worst.max((d2 / w2.max(1e-300)).sqrt());

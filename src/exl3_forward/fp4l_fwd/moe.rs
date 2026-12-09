@@ -47,7 +47,7 @@ pub(super) fn nv4_tiles_fn(mt: usize) -> (&'static str, usize) {
 /// Decode / verify (m <= 16) routed experts. Each active expert computes every
 /// row. Gate/up and SiLU produce sc.din [slot][m][mi], then down writes sc.yd.
 pub(crate) fn moe_experts_decode(l: &Launcher, sc: &mut Scratch, fx: &FxMoe, h: usize, mi: usize, m: usize,
-                                emax: usize, single_gpu_top10: bool) -> Result<()> {
+                                emax: usize, single_gpu_top10: bool, routed_masks: bool) -> Result<()> {
     anyhow::ensure!((1..=16).contains(&m) && h % 128 == 0 && mi % 128 == 0,
                     "FP4L MoE decode: m {m}, h {h}, mi {mi} outside the xf_nv4_moe contract");
     crate::metrics::fp4l_moe(m);
@@ -62,27 +62,23 @@ pub(crate) fn moe_experts_decode(l: &Launcher, sc: &mut Scratch, fx: &FxMoe, h: 
     };
     #[cfg(not(all(windows, target_arch = "aarch64")))]
     let fused = false;
-    if fused && single_gpu_top10 && m > 1 {
-        #[cfg(all(windows, target_arch = "aarch64"))] {
-            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *ENABLED.get_or_init(|| {
-                let option = crate::opt!("n1x-mask-expert-down");
-                crate::opts::is_on_value(crate::opts::get(option).as_deref().unwrap_or(option.def().def))
-            }) {
-                static ANNOUNCE: std::sync::Once = std::sync::Once::new();
-                ANNOUNCE.call_once(|| crate::reprintln!("[N1X] NVFP4 routed down stores only selected token rows"));
-                // FP4L addresses experts by idxmap and never consumes trellis word offsets.
-                let masks = *sc.offs_d.device_ptr();
-                xflaunch!(l, "xf_nv4_decode_gu_mask", ((mi / 32) as u32, emax as u32, 1), (128, 1, 1), 0,
-                          (&fx.gu_w, &fx.gu_s, &fx.gs, &sc.x, &mut sc.din, &sc.idxmap, &sc.esel,
-                           m as i32, h as i32, mi as i32, &sc.ids, masks))?;
-                return xflaunch!(l, "xf_nv4_down_mask", ((h / 64) as u32, emax as u32, 1), (128, 1, 1), 0,
-                                 (&fx.dn_w, &fx.dn_s, &fx.gs, &sc.din, &mut sc.yd, &sc.idxmap, &sc.esel,
-                                  masks, m as i32, mi as i32, h as i32));
-            }
-        }
-    }
-    if fused {
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    let masked_down = {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        fused && single_gpu_top10 && m > 1 && *ENABLED.get_or_init(|| {
+            let option = crate::opt!("n1x-mask-expert-down");
+            crate::opts::is_on_value(crate::opts::get(option).as_deref().unwrap_or(option.def().def))
+        })
+    };
+    #[cfg(not(all(windows, target_arch = "aarch64")))]
+    let masked_down = false;
+    // FP4L addresses experts by idxmap and can use the trellis offsets as packed u32 masks.
+    let masks = *sc.offs_d.device_ptr();
+    if masked_down && !routed_masks {
+        xflaunch!(l, "xf_nv4_decode_gu_mask", ((mi / 32) as u32, emax as u32, 1), (128, 1, 1), 0,
+                  (&fx.gu_w, &fx.gu_s, &fx.gs, &sc.x, &mut sc.din, &sc.idxmap, &sc.esel,
+                   m as i32, h as i32, mi as i32, &sc.ids, masks))?;
+    } else if fused {
         static ANNOUNCE: std::sync::Once = std::sync::Once::new();
         ANNOUNCE.call_once(|| crate::reprintln!("[N1X] decode dispatched xf_nv4_decode_gu_silu for NVFP4 gate/up and SiLU"));
         xflaunch!(l, "xf_nv4_decode_gu_silu", ((mi / 32) as u32, emax as u32, 1), (128, 1, 1), 0,
@@ -94,6 +90,13 @@ pub(crate) fn moe_experts_decode(l: &Launcher, sc: &mut Scratch, fx: &FxMoe, h: 
                    m as i32, h as i32, (2 * mi) as i32, mi as i32))?;
         xqlaunch!(l, "xq_moe_gate_mul", ((emax * m * mi).div_ceil(256) as u32, 1, 1), (256, 1, 1), 0,
                   (&mut sc.din, &sc.ygu, (m * mi) as i64, &sc.esel))?;
+    }
+    if masked_down {
+        static ANNOUNCE: std::sync::Once = std::sync::Once::new();
+        ANNOUNCE.call_once(|| crate::reprintln!("[N1X] NVFP4 routed down stores only selected token rows"));
+        return xflaunch!(l, "xf_nv4_down_mask", ((h / 64) as u32, emax as u32, 1), (128, 1, 1), 0,
+                         (&fx.dn_w, &fx.dn_s, &fx.gs, &sc.din, &mut sc.yd, &sc.idxmap, &sc.esel,
+                          masks, m as i32, mi as i32, h as i32));
     }
     xflaunch!(l, f, ((h / 64) as u32, emax as u32, 1), (128, 1, 1), 0,
               (&fx.dn_w, &fx.dn_s, &fx.gs, &sc.din, (m * mi) as i64, &mut sc.yd, &sc.idxmap, &sc.esel,

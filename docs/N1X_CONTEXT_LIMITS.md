@@ -216,6 +216,35 @@ The short single-client check used the same uncached PP2048/TG128 request twice 
 
 Each pack answered all eight reasoning questions correctly and matched its pinned reference for all 998 reasoning tokens and all 512 tokens across the code, prose, long-prompt and multi-turn fixtures. The DotH reasoning run recorded 80 packed rounds. Both packs executed six interleaved decode steps in their reasoning runs. Base also passed the cancellation and slot-reuse checks. [Expert answer checks](../scripts/test_n1x_expert_quality.ps1) · [Token comparison](../scripts/compare_n1x_tokens.ps1)
 
+### Stored-BF16 decode router
+
+For the local Qwen3.8 packs, the router GEMM reads the stored BF16 weights and produces 512 FP32 logits per token. On single-GPU Windows ARM64 CC 12.1, `xf_router_topk_route` selects the same ten experts, renormalizes their FP32 weights, and assigns compact expert slots in first-seen order. It also publishes each slot's token mask for the NVFP4 down projection. This removes one CUDA launch per eligible MoE layer, or 48 per trunk decode step. The kernel uses the existing routing counter and scratch. Single-row decode bypasses the counter. [Decode dispatch](../src/exl3_forward/moe.rs) · [CUDA kernel](../kernels/gpu_fp4l_n1x.cu)
+
+Use `--n1x-fuse-decode-router off` for the original selector and route kernels. The stored-weight GPU probe runs both implementations eagerly and through CUDA graphs at every width from 1 to 16. It checks FP32 weight bits, IDs, compact slots, token masks, guards and counter reset. Inputs include ties, nearly equal logits, disjoint picks, nonfinite rows and logits from the actual layer-0 router. [GPU probe](../src/exl3_forward/fp4l_fwd/probe_gpu/decode_router.rs)
+
+Each of the 256 threads keeps its two softmax exponentials in registers across the original denominator reduction. The CUDA 13.5 `sm_121a` cubin uses 29 registers per thread in the fused router, with zero local memory and stack. The generic selector uses 39 registers. All 1,768 disassembled instructions in the generic selector matched the previous qualified cubin, including the selector used for prefill.
+
+The staged release passed all 160 eager and graph parity cases independently on cubin and driver-JIT PTX. The table reports median GPU microseconds per routing operation on layer-0 logits. Each measurement replayed a graph of 32 operations four times. Reference and fused arms alternated order across ten pairs per width per image. The fused arm won all 100 pairs. The timing starts after the BF16 logits GEMM and ends when the slot tables are ready. The fused arm also supplies the token masks that the reference builds later in gate/up.
+
+| Token rows in the decode or verify pass | Cubin reference → fused (µs) | PTX reference → fused (µs) |
+|---:|---:|---:|
+| 1 | 12.342 → 8.186 | 12.342 → 8.180 |
+| 2 | 12.989 → 9.059 | 12.983 → 9.057 |
+| 4 | 11.939 → 7.463 | 14.503 → 9.066 |
+| 8 | 14.300 → 7.477 | 14.303 → 7.465 |
+| 16 | 19.043 → 7.518 | 19.040 → 7.479 |
+
+The serving check used the same release executable (SHA-256 `4ef02b6073eff9abe7008da7822137c34cd769676ab5f64193cc3e5fd02afeed`) with the router off and on. Each fresh server processed two uncached PP2048/TG128 requests with the same prompt and expected answer. Each cell lists those two requests in order. Base used PTX and ran the off arm first. DotH used cubin and ran the on arm first. Full-model decode showed a small gain on this workload.
+
+| Pack and router | Prefill tok/s | Decode tok/s | Wall seconds |
+|---|---:|---:|---:|
+| Base, off | 1,456 / 1,594 | 23.21 / 29.96 | 6.928 / 5.563 |
+| Base, on | 1,511 / 1,610 | 23.98 / 30.00 | 6.699 / 5.544 |
+| DotH, off | 1,493 / 1,583 | 32.08 / 48.99 | 5.366 / 3.911 |
+| DotH, on | 1,497 / 1,584 | 32.44 / 49.49 | 5.318 / 3.884 |
+
+Both packs answered all eight reasoning cases correctly with fusion enabled. Each matched its pinned reference on 998 reasoning tokens and 512 tokens from four additional fixtures. DotH exercised 80 packed verification rounds. Base also passed its cancellation and slot-reuse check. The release gate matched 2,604 PTX entry signatures across 25 modules. [Answer check](../scripts/test_n1x_expert_quality.ps1) · [Token comparison](../scripts/compare_n1x_tokens.ps1)
+
 ### Previous native release trials
 
 The local test adapter was the 48-SM `10DE:2E03` RTX Spark N1X running Windows build 28000 and NVIDIA driver 621.47. Both native release-profile binaries report v0.8.3 and kernel build `3a4cc17a1be80264`.

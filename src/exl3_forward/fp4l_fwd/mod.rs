@@ -67,6 +67,8 @@ pub(super) const XF_FNS: &[&str] = &[
     "xf_nv4_decode_gu_mask",
     #[cfg(all(windows, target_arch = "aarch64"))]
     "xf_nv4_down_mask",
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    "xf_router_topk_route",
 ];
 
 /// Launch an entry of the gpu_fp4l module on the trunk's stream (the xqlaunch! contract minus PDL:
@@ -240,6 +242,9 @@ pub(super) fn fx_scratch_on() -> bool { FX_SCRATCH.load(std::sync::atomic::Order
 
 /// The model-level precision context of an FP4-Local pack.
 pub(crate) struct FxCtx {
+    /// Native single-GPU 512-expert/top-10 router, selected once at load.
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    pub n1x_decode_router: bool,
     /// --fp4l-plain exact
     pub plain: bool,
     /// --fp4l-norms f32
