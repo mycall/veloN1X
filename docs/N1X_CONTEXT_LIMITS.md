@@ -27,6 +27,22 @@ On the 8 GB carveout, the four-lane native server used a 65,536-token configured
 
 The capacity profile's `--graph-precapture off` disables packed speculative verification. With precapture on, the engine captured 328 decode graphs at boot, reported 935 MB of additional device memory and executed packed rounds. At 512 input tokens, most of the aggregate decode gain came from C1 to C2. At 16,384 tokens, the median last client in a C4 wave waited 43.5 seconds for its first output. All 216 measured responses recalled their own key and matched the corresponding control text. The control ran first, with the additional C1/C2 prompts collected in a second pass on that server. These measurements establish operating points for this workload. [Wave timings and correctness checks](N1X_QWEN38_SCALING.csv)
 
+### Four-lane DotH and DFlash2 on the 96 GB N1X
+
+On native Windows ARM64, an external Flash-Next DFlash2 draft initially crashed the four-lane server during the second wave of four reasoning requests. After other lanes finished, a solo speculative round tried to refresh an eight-row draft buffer with nine committed rows. Commit `f4cae791` limits solo MTP and copy proposals to the active DFlash2 block width minus the target token. Packed rounds retain their normal depth. When several lanes are active the scheduler uses the pack's MTP path. An eligible lone lane can use the external DFlash2 draft. [Scheduler](../src/exl3_serve/mtp_round.rs)
+
+After boost was enabled, each configuration started in a fresh process with `-Model DotH -Profile Concurrent -DumpTokens`. The external-draft run added `-DFlash2`. Each server passed two repetitions of the eight-question thinking test, four requests at a time. All 998 generated token IDs per repetition matched the archived DotH reference. Four simultaneous requests were observed on both servers. DotH MTP served 157 packed rounds across its two repetitions. With DFlash2 enabled, the scheduler served 163 packed rounds and 40 lone-lane DFlash2 rounds with 132 accepted draft tokens. Both servers answered a subsequent lone request and passed the health check after the streaming workload. [Concurrent answer check](../scripts/test_n1x_expert_quality.ps1)
+
+Each fresh server then served one four-client streaming group with 2,048 input tokens and 128 generated tokens per client. All four clients recalled their own key on each run. The table uses the same streaming calculations as the archived C4 capacity trial. Aggregate decode spans the first output token through the last client's completion.
+
+| C4 configuration | Configured window per lane | Input per client | Aggregate prefill tok/s | Aggregate streamed decode tok/s | Group wall seconds |
+|---|---:|---:|---:|---:|---:|
+| DotH MTP | 65,536 | 2,048 | 1,135.51 | 31.68 | 17.56 |
+| DotH with DFlash2 | 65,536 | 2,048 | 1,207.53 | 32.41 | 17.24 |
+| Archived DotH MTP capacity trial | 131,072 | 130,912 | 1,569.62 | 1.98 | 337.71 |
+
+The short trials establish four-lane operation for these requests. The archived trial used much longer prompts and lazy graph capture. Its 131,072-token C4 setting remains outside the usable matrix. A single timed group per draft mode gives insufficient evidence to rank them by speed. [Archived timings](N1X_CONTEXT_RUNS.csv) · [Streaming workload](../scripts/bench_n1x.ps1)
+
 ## Capacity and recall at the 8 GB setting
 
 The December 8 post-reboot trials used the same local DotH pack on the same 48-SM laptop, plugged in on the Balanced power scheme. Windows reported 7.99 GiB dedicated and 94.80 GiB shared, or 102.79 GiB combined. The pre-load DXGI local budget was 102.03 GiB and CUDA reported 101.84 GiB free. At the 96 GB setting these readings were 111.24 GiB combined, 110.49 GiB budget and 103.24 GiB free.

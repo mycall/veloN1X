@@ -203,6 +203,8 @@ To use the external `Qwen3.8-Flash-Next-DFlash2` draft, pass `-DFlash2` with eit
 
 Each command starts a separate server. On the 96 GB N1X, both targets loaded the Flash-Next draft with SHA-256 `d6723f2a359eaf33ec0c95f22ae8edda896774020c552296a85e1913b4d3186f`. Each served four DFlash2 rounds, accepted 25 draft tokens and recorded zero fallback rounds on one greedy request to list the integers 1 through 10. Both answers matched the DotH MTP control. The boot banner reports `spec=dflash2`. Increases in `exl3_df2_rounds_total` and `exl3_df2_tokens_accepted_total` on `/metrics` confirm that the external draft contributed to generation. These checks cover single-client operation at 4,096 configured context.
 
+For the four-lane DotH configuration with the external draft, use `.\scripts\run_n1x.ps1 -Model DotH -Profile Concurrent -DFlash2`. Native release `f4cae791` passed repeated four-client answer and token checks with packed decoding active. [Four-lane qualification and context comparison](N1X_CONTEXT_LIMITS.md#four-lane-doth-and-dflash2-on-the-96-gb-n1x)
+
 With the server running, send the greedy smoke request from a second PowerShell window.
 
 ```powershell
