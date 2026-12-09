@@ -233,7 +233,7 @@ xf_route_scatter(const int* __restrict__ ids, int* __restrict__ cand, const int*
 
 // Decode/verify uses the union of experts across M (1..16) rows. Two warps
 // compute 32 gate columns; two compute the matching up columns. Each warp
-// runs the original projection, including its two-block weight prefetch.
+// runs the same projection, with the prefetch depth selected for its row count.
 template<bool MASKED>
 __device__ __forceinline__ void xf_decode_gu(const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
                       const float* __restrict__ GS, const __half* __restrict__ X,
@@ -256,7 +256,12 @@ __device__ __forceinline__ void xf_decode_gu(const uint8_t* __restrict__ W, cons
     }
     const int tile = blockIdx.x * 2 + (warp & 1), projection = warp >> 1;
     float acc[2][4] = {};
-    xf_nv4_moe_project<true>(W, S, X, e, tile + projection * (mi / 16), M, K, 2 * mi, acc);
+    const int column_tile = tile + projection * (mi / 16);
+    if (M == 1 && K == 2560 && mi == 640) {
+        xf_nv4_moe_project<true, 1>(W, S, X, e, column_tile, M, K, 2 * mi, acc);
+    } else {
+        xf_nv4_moe_project<true>(W, S, X, e, column_tile, M, K, 2 * mi, acc);
+    }
 
     // Index shared up pairs by their producing lane; the gate warp reads
     // the same lane and column, without changing the FP16 rounding points.

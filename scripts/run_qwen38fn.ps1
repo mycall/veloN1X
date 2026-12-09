@@ -67,9 +67,15 @@ if ($Mode -eq 'Probe') {
     if ($Profile -in 'Coding','Concurrent') {
         $packLanes = if ($Model -eq 'DotH' -and !$DisableMtp) { 'on' } else { 'off' }
         # The chat API uses the remaining context when the client omits its output budget.
-        $params += @('--max-batch','4','--max-seq-len','65536','--prefix-cache','off',
+        $params += @('--max-batch','4','--max-seq-len','65536',
             '--prefix-ckpt-mem-gb','0','--graph-precapture','on','--lane-pack',$packLanes,
             '--prefill-chunk','1024','--prefill-interleave','2')
+        if (!($EngineArgs -match '^--prefix-cache(=|$)')) {
+            $params += @('--prefix-cache','off')
+        }
+        if ($Profile -eq 'Coding' -and !($EngineArgs -match '^--prefix-pool-gb(=|$)')) {
+            $params += @('--prefix-pool-gb','0')
+        }
         if ($Profile -eq 'Coding' -and !($EngineArgs -match '^--chunked-prefill(=|$)')) {
             $params += @('--chunked-prefill','cap512')
         }

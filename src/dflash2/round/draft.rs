@@ -1148,7 +1148,12 @@ impl Df2Round {
         let packed = (((ntot as u64) << 32) | ((ring() as u64) << 16) | ring_stride() as u64);
         let causal_bit = if crate::dflash2::is_causal() { crate::dflash2::DF2_WB_CAUSAL } else { 0 };
         let window_b = (causal_bit | (window << crate::dflash2::DF2_WB_SHIFT) | eff_block) as i32;
-        klaunch!(self, "gqa_attn_band_ring_b", ((eff_block * nq) as u32, 1, 1), (head_dim() as u32, 1, 1), smem as u32,
+        // Both heads retain their own softmax scratch, including the graph replay window bound.
+        let paired = cfg!(all(windows, target_arch = "aarch64"))
+            && nq == 32 && nkv == 8 && head_dim() == 128 && window == 2048 && eff_block == 8;
+        let heads_per_cta = if paired { 2 } else { 1 };
+        klaunch!(self, "gqa_attn_band_ring_b", ((eff_block * nq / heads_per_cta) as u32, 1, 1),
+            (head_dim() as u32, 1, 1), (smem * heads_per_cta) as u32,
             (d(&blk.attn), d(&blk.q), d(&self.k_ring[li]), d(&self.v_ring[li]),
              d(&self.pos_blk), packed, self.ntot_dev, nh_packed, window_b, fbits(scale)));
         if ctl_dual_write && li == 0 {

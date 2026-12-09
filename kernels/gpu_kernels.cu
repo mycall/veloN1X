@@ -674,6 +674,88 @@ extern "C" __global__ void __launch_bounds__(128) gqa_attn_band_b(
 // replay path needs ntot to vary per replay while the launch config (smem, args) is frozen at
 // capture, so the graph writes the current ntot to a device int and passes its address here.
 // Pass NULL/0 to keep the exact packed-arg behavior (bit-identical — the S4F probe path).
+// Two adjacent query heads share one KV head. Keep separate per-head reductions,
+// visiting dimensions and positions in the same order as the one-head kernel.
+static __device__ __forceinline__ void df2_ring_pair(
+        __nv_bfloat16* out, const __nv_bfloat16* q, const __nv_bfloat16* k_cache,
+        const __nv_bfloat16* v_cache, volatile float* scratch, const int* pos,
+        int nh, int nkv, int hd, int window, int ntot, int B, int C_ring,
+        int stride, bool causal, float scale) {
+    const int b = blockIdx.x / (nh / 2);
+    const int qh = 2 * (blockIdx.x % (nh / 2));
+    const int kvh = qh / (nh / nkv);
+    const int d = threadIdx.x;
+    const int c = ntot - B;
+    const int lo = max(0, pos[b] - window + 1);
+    const int end = causal ? c + b + 1 : ntot;
+    const int span = min(ntot, window + B);
+    const int qi = (b * nh + qh) * hd;
+    volatile float* scores = scratch + 2 * hd;
+    volatile float* red = scores + 2 * span;
+    scratch[d] = __bfloat162float(q[qi + d]);
+    scratch[hd + d] = __bfloat162float(q[qi + hd + d]);
+    __syncthreads();
+
+    float mx[2] = {-1e30f, -1e30f};
+    for (int j = lo + d; j < end; j += hd) {
+        const int row = j < c ? j % C_ring : C_ring + (j - c);
+        const auto* key = k_cache + ((long long)kvh * stride + row) * hd;
+        float s0 = 0.f, s1 = 0.f;
+        for (int i = 0; i < hd; ++i) {
+            const float k = __bfloat162float(key[i]);
+            s0 = fmaf(scratch[i], k, s0);
+            s1 = fmaf(scratch[hd + i], k, s1);
+        }
+        scores[j - lo] = s0 * scale;
+        scores[span + j - lo] = s1 * scale;
+        mx[0] = fmaxf(mx[0], s0 * scale);
+        mx[1] = fmaxf(mx[1], s1 * scale);
+    }
+
+    float inv[2];
+    for (int h = 0; h < 2; ++h) {
+        volatile float* r = red + 32 * h;
+        float v = mx[h];
+        for (int off = 16; off; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+        if ((d & 31) == 0) r[d >> 5] = v;
+        __syncthreads();
+        if (d == 0) {
+            v = r[0];
+            for (int w = 1; w < hd / 32; ++w) v = fmaxf(v, r[w]);
+            r[0] = v;
+        }
+        __syncthreads();
+        const float peak = r[0];
+        float sum = 0.f;
+        for (int j = lo + d; j < end; j += hd) {
+            const int ix = h * span + j - lo;
+            const float prob = expf(scores[ix] - peak);
+            scores[ix] = prob;
+            sum += prob;
+        }
+        for (int off = 16; off; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+        __syncthreads(); // all warps have read the peak before r is reused
+        if ((d & 31) == 0) r[d >> 5] = sum;
+        __syncthreads();
+        if (d == 0) {
+            sum = r[0];
+            for (int w = 1; w < hd / 32; ++w) sum += r[w];
+            r[0] = sum;
+        }
+        __syncthreads();
+        inv[h] = 1.f / r[0];
+    }
+    float a0 = 0.f, a1 = 0.f;
+    for (int j = lo; j < end; ++j) {
+        const int row = j < c ? j % C_ring : C_ring + (j - c);
+        const float v = __bfloat162float(v_cache[((long long)kvh * stride + row) * hd + d]);
+        a0 = fmaf(scores[j - lo] * inv[0], v, a0);
+        a1 = fmaf(scores[span + j - lo] * inv[1], v, a1);
+    }
+    out[qi + d] = __float2bfloat16(a0);
+    out[qi + hd + d] = __float2bfloat16(a1);
+}
+
 extern "C" __global__ void __launch_bounds__(128) gqa_attn_band_ring_b(
     __nv_bfloat16* __restrict__ out,          // [nh*hd, B] col-major
     const __nv_bfloat16* __restrict__ q,      // [nh*hd, B] col-major
@@ -698,6 +780,11 @@ extern "C" __global__ void __launch_bounds__(128) gqa_attn_band_ring_b(
     // ptxas -O0/-O1 and volatile-at-O3 are bit-stable over 4x10k launches (repro:
     // kernels/tests/sm121_ptxas_race_repro.cu). Do NOT silently drop the volatile.
     extern __shared__ volatile float sm[];
+    if (gridDim.x * 2 == (unsigned)(B * nh)) {
+        df2_ring_pair(out, q, k_cache, v_cache, sm, pos, nh, nkv, hd, window,
+                      ntot, B, C_ring, stride, causal, scale);
+        return;
+    }
     const int b  = blockIdx.x / nh;
     const int qh = blockIdx.x % nh;
     const int kvh = qh / (nh / nkv);

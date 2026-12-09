@@ -605,13 +605,12 @@ __device__ __forceinline__ void xf_nv4_step(float acc[2][4], const uint32_t n0x,
 //   gu mode (nsplit = N/2): rows < nsplit take GS[e][0], rows >= nsplit GS[e][1]; X = x [M][K]
 //      (x_slot_stride 0). dn mode (nsplit = N): GS[e][2]; X = din [slot][M][K].
 //   Y [slot][M][N] f16 (gu: the fused gate|up row xq_moe_gate_mul reads).
-// U = 4 128-k blocks of weights in flight per warp (36 registers); activations are L1-resident.
+// U selects the number of 128-column weight blocks in flight per warp.
 // ------------------------------------------------------------------------------------------------
-template <bool CVT>
+template <bool CVT, int U = 2>
 __device__ __forceinline__ void xf_nv4_moe_project(
         const uint8_t* __restrict__ W, const uint8_t* __restrict__ S, const __half* __restrict__ Xs,
         int e, int tile, int M, int K, int N, float (&acc)[2][4]) {
-    constexpr int U = 2;
     const int lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
     const int KB = K >> 7;
     const uint8_t* wt = W + (size_t)e * N * (K >> 1) + (size_t)tile * KB * 1024 + lane * 16;

@@ -77,6 +77,22 @@ The stage names in launch order were `qsa_score_pooled_mr`, `xq_qsa_topk_asc3`, 
 
 A second 32,768-token trace forced `--exl3-sel-gather hg1`, which assigns one head to each warp. It averaged 266.8 µs over 153 eight-row gathers. The default assigns three heads per warp for this shape and averaged 206.3 µs over 144 gathers. The runs had different warm-up histories and other kernels also varied in duration. This comparison supports keeping the current dispatch for eight-row verification.
 
+### Coding cache footprint and follow-up reuse
+
+At four lanes × 65,536 positions with Q8 KV, the server reported 3,422,604,288 bytes of target KV, 1,006,645,248 bytes of indexer keys, and 369,104,128 bytes for the DotH head and its index. These three allocation counters total **4.47 GiB**. DFlash2 has separate sliding-window buffers. The local PLE n-gram weights and scales occupy 26.82 GiB on SSD. Windows manages their file-cache residency.
+
+The Coding preset leaves prefix reuse off. To enable bounded prompt-end reuse, run `.\scripts\run_qwen38fn.ps1 -EngineArgs @('--prefix-cache','on')`. This keeps the per-lane prompt-end snapshots and sets both the shared prefix pool and intermediate checkpoint budgets to zero.
+
+On a 2,557-token Rust follow-up, a fresh server reused 2,526 tokens from the prior turn. Total request time for 15 generated tokens was 742 ms, versus 2,638 ms cold. All generated IDs matched. The first generated token's log probability changed from −0.083995 to −0.086370. An exact repeat reused 2,556 tokens and matched all reported log probabilities. These single observations explain the opt-in default for users who require identical model scores.
+
+### Native decode kernel changes
+
+On the 6,144-core N1X the 2,560 × 640 FP4 gate/up projection uses one outstanding 128-column weight block per warp for a single input row. Multi-row verification keeps two. DFlash2 now runs two query heads per block for its 32-query-head, eight-KV-head, 128-dimensional, eight-row, 2,048-window draft on native Windows ARM64. Both heads reuse each KV load and retain their own softmax reductions. Shared memory is sized for the entire window during CUDA graph capture.
+
+In paired CUDA-event measurements, the single-row FP4 gate/up projection took about 20 µs versus 29 µs previously. At position 32K the paired-head ring took about 0.55 ms versus 1.4 ms. The device probes compared output bytes, including causal and noncausal attention on both sides of the ring wrap. These timings cover individual kernels.
+
+A four-lane Coding server handled one 2,561-token coding prompt at a time with zero cached tokens and generated 128 tokens per request. After one warm-up, old/new wall times were 4.252/4.081 s and 4.312/4.110 s. All three generated ID traces matched. Both servers reported 102 DFlash2 rounds and 252 accepted tokens across the three requests. This short smoke used one greedy prompt, with the old binary run first.
+
 ## Capacity and recall at the 8 GB setting
 
 The December 8 post-reboot trials used the same local DotH pack on the same 48-SM laptop, plugged in on the Balanced power scheme. Windows reported 7.99 GiB dedicated and 94.80 GiB shared, or 102.79 GiB combined. The pre-load DXGI local budget was 102.03 GiB and CUDA reported 101.84 GiB free. At the 96 GB setting these readings were 111.24 GiB combined, 110.49 GiB budget and 103.24 GiB free.
