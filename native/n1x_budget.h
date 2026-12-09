@@ -8,3 +8,4 @@ struct N1xBudget {
 };
 extern "C" int velo_n1x_budget(N1xBudget* out);
 extern "C" int velo_n1x_host_memory(uint64_t* available, uint64_t* commit);
+extern "C" int velo_n1x_gpu_temperature_c();

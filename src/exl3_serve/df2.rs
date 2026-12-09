@@ -188,9 +188,9 @@ pub(crate) fn df2_boot_line_engaged(dir: &str, sha: &str, block: usize, shard: b
             if shard { "on" } else { "off" }, tp, crate::exl3_forward::MTP_MAX_K)
 }
 
-/// The fallback boot line: `[exl3-serve] df2: FALLBACK to pack MTP (<reason>)`.
-pub(crate) fn df2_boot_line_fallback(reason: &str) -> String {
-    format!("[exl3-serve] df2: FALLBACK to pack MTP ({reason})")
+pub(crate) fn df2_boot_line_fallback(reason: &str, pack_mtp_live: bool) -> String {
+    let mode = if pack_mtp_live { "FALLBACK to pack MTP" } else { "off, plain decode" };
+    format!("[exl3-serve] df2: {mode} ({reason})")
 }
 
 // ---- DF2 counters (the /metrics series `exl3_df2_*`) ---------------------------------------

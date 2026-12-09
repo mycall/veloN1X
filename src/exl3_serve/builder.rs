@@ -288,6 +288,7 @@ pub(super) fn build_serve(args: &[String], model_dir: &str, tp: Option<crate::ex
         && df2_draft_dir.is_none();
     let mut model = FwdModel::load_tp_with_mtp(model_dir, width, max_pos, tp, !skip_mtp)?;
     st_weights.ok();
+    let spec_live = spec_live(model.mtp.is_some(), crate::exl3_forward::mtp_off_by_opt());
     // ---- ISSUES[94]: the DFlash2 (DF2) boot gate + round load. Exactly ONE line per boot —
     // ENGAGED or FALLBACK with the reason — and a load failure is a FALLBACK, never a dead
     // boot (the pack MTP this server already has serves every request unchanged).
@@ -296,7 +297,7 @@ pub(super) fn build_serve(args: &[String], model_dir: &str, tp: Option<crate::ex
                           model.cfg.vocab_size, model.cfg.num_layers, max_seq_len,
                           tp_world as usize) {
         Some(reason) => {
-            println!("{}", df2_boot_line_fallback(&reason));
+            println!("{}", df2_boot_line_fallback(&reason, spec_live));
             // FLASHNEXT-DF2-B (TP=2 boot 2026-10-23): a node re-parses the head's argv and reads
             // --draft-dir from ITS OWN disk (the EXL3 TP sync ships the pack, not the drafter). A
             // node without the artifact fell to the 27B default geometry, reported a "dims
@@ -339,7 +340,7 @@ pub(super) fn build_serve(args: &[String], model_dir: &str, tp: Option<crate::ex
                     df2_mark_engaged();
                     df2 = Some(r);
                 }
-                Err(e) => println!("{}", df2_boot_line_fallback(&format!("load failed: {e:#}"))),
+                Err(e) => println!("{}", df2_boot_line_fallback(&format!("load failed: {e:#}"), spec_live)),
             }
         }
     }
@@ -362,7 +363,6 @@ pub(super) fn build_serve(args: &[String], model_dir: &str, tp: Option<crate::ex
     // SURFACE2 item 4: the boot lines that describe HOW this server speculates print only when it
     // does. With --mtp off (or the hatch) the WP23 DDS line, the lane-order line, the shared-step
     // line and the spec-sampling line described rounds that never run.
-    let spec_live = spec_live(model.mtp.is_some(), crate::exl3_forward::mtp_off_by_opt());
     if let Some(line) = head_loaded_line(model.mtp.is_some(), crate::exl3_forward::mtp_off_by_opt()) {
         if crate::boot_report::debug() {
             crate::dprintln!("{line}");

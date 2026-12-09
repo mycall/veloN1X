@@ -75,11 +75,13 @@
                    format!("[exl3-serve] df2: ENGAGED draft=/d sha256={sha} block=8 round-shard=off (DFlash2 chain on EXL3, TP=1; chain verify k<=10 = the pack MTP wide-verify width)"));
         assert_eq!(df2_boot_line_engaged("/d2", &sha, 16, true, 2),
                    format!("[exl3-serve] df2: ENGAGED draft=/d2 sha256={sha} block=16 round-shard=on (DFlash2 chain on EXL3, TP=2; chain verify k<=10 = the pack MTP wide-verify width)"));
-        assert_eq!(df2_boot_line_fallback("source"),
+        assert_eq!(df2_boot_line_fallback("no --draft-dir", false),
+                   "[exl3-serve] df2: off, plain decode (no --draft-dir)");
+        assert_eq!(df2_boot_line_fallback("source", true),
                    "[exl3-serve] df2: FALLBACK to pack MTP (source)");
-        assert_eq!(df2_boot_line_fallback("no --draft-dir"),
+        assert_eq!(df2_boot_line_fallback("no --draft-dir", true),
                    "[exl3-serve] df2: FALLBACK to pack MTP (no --draft-dir)");
-        assert_eq!(df2_boot_line_fallback("load failed: no such file"),
+        assert_eq!(df2_boot_line_fallback("load failed: no such file", true),
                    "[exl3-serve] df2: FALLBACK to pack MTP (load failed: no such file)");
     }
 

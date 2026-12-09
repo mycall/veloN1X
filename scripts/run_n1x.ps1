@@ -43,6 +43,10 @@ $priorCache = $env:CUDA_CACHE_PATH
 $priorSize = $env:CUDA_CACHE_MAXSIZE
 try {
     $env:PATH = "$(Join-Path $env:CUDA_PATH 'bin\arm64');$(Join-Path $env:CUDA_PATH 'bin');$priorPath"
+    if (!$env:CUDA_CACHE_PATH) {
+        $env:CUDA_CACHE_PATH = (New-Item -ItemType Directory -Force (Join-Path $PSScriptRoot '../target/n1x-cuda-cache')).FullName
+    }
+    if (!$env:CUDA_CACHE_MAXSIZE) { $env:CUDA_CACHE_MAXSIZE = '2147483648' }
     $params = @('--model-dir',$pack,'--no-update-check')
     if ($Fp4lImage -ne 'auto') { $params += @('--n1x-fp4l-image',$Fp4lImage) }
     if ($FuseExpertGate) { $params += @('--n1x-fuse-expert-gate','on') }
@@ -51,12 +55,6 @@ try {
         $params += '--probe-fp4l-gpu'
     } else {
         $params += @('--server','--host','127.0.0.1','--port',"$Port",'--ple-ram','ssd','--gpu-wait','block')
-        if ($Profile -ne 'Smoke') {
-            if (!$env:CUDA_CACHE_PATH) {
-                $env:CUDA_CACHE_PATH = (New-Item -ItemType Directory -Force (Join-Path $PSScriptRoot '../target/n1x-cuda-cache')).FullName
-            }
-            if (!$env:CUDA_CACHE_MAXSIZE) { $env:CUDA_CACHE_MAXSIZE = '2147483648' }
-        }
         if ($Profile -eq 'Concurrent') {
             $packLanes = if ($Model -eq 'DotH' -and !$DisableMtp) { 'on' } else { 'off' }
             $params += @('--max-batch','4','--max-seq-len','65536','--max-tokens','512','--prefix-cache','off',

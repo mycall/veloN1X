@@ -67,7 +67,8 @@ pub fn render(engine_alive: bool) -> String {
         let (on, hot, peak, soft, hard, paced, held, holds, calls) = crate::thermal::counters();
         o.push_str("# HELP velogb10_thermal_guard NIGHT1 --thermal-guard: 1 = GPU work is paced by the box temperature, 0 = off (or not started: no GPU work yet / no thermal zone).\n# TYPE velogb10_thermal_guard gauge\n");
         o.push_str(&format!("velogb10_thermal_guard {}\n", on as u8));
-        o.push_str("# HELP velogb10_thermal_celsius NIGHT1: the hottest ACPI board zone now, its peak since boot, and the governor's soft / hard limits (C).\n# TYPE velogb10_thermal_celsius gauge\n");
+        let sensor = if cfg!(all(windows, target_arch = "aarch64")) { "NVML GPU" } else { "hottest board zone" };
+        o.push_str(&format!("# HELP velogb10_thermal_celsius {sensor} temperature now, its peak since boot, and the governor's soft / hard limits (C).\n# TYPE velogb10_thermal_celsius gauge\n"));
         o.push_str(&format!("velogb10_thermal_celsius{{which=\"now\"}} {hot:.1}\nvelogb10_thermal_celsius{{which=\"peak\"}} {peak:.1}\nvelogb10_thermal_celsius{{which=\"soft\"}} {soft:.1}\nvelogb10_thermal_celsius{{which=\"hard\"}} {hard:.1}\n"));
         o.push_str("# HELP velogb10_thermal_paced_seconds_total NIGHT1: seconds GPU work was paused between the soft and the hard limit.\n# TYPE velogb10_thermal_paced_seconds_total counter\n");
         o.push_str(&format!("velogb10_thermal_paced_seconds_total {paced:.3}\n"));

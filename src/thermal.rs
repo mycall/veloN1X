@@ -8,7 +8,8 @@
 //!
 //! So the engine paces itself. A sampler thread reads the hottest `/sys/class/thermal/thermal_zone*` (the board
 //! zones run 8-15 C above what `nvidia-smi` reports for the GPU) every 250 ms. [`pace`] is called once per unit
-//! of GPU work on every rank (each prefill pass, each scheduler step): below `--thermal-soft-c` it returns at
+//! of GPU work on every rank (each prefill pass, each scheduler step). On Windows ARM64 the sampled temperature
+//! comes from the CUDA GPU's NVML sensor. Below `--thermal-soft-c` the governor returns at
 //! once; between the soft and the hard limit it sleeps a share of the time the GPU just worked (the GPU duty cycle
 //! falls linearly to 15% at the hard limit), so the temperature settles inside the band; inside every prefill pass
 //! [`pace_pass`] does the same every 4 layers (it first drains the queued GPU work, so the sleep idles the GPU); at `--thermal-hard-c` it
@@ -32,7 +33,6 @@ static HELD_NS: AtomicU64 = AtomicU64::new(0); // time slept by pace() at or abo
 static PACED_CALLS: AtomicU64 = AtomicU64::new(0);
 static HOLDS: AtomicU64 = AtomicU64::new(0);
 static IN_BAND: AtomicBool = AtomicBool::new(false); // for the transition lines
-static ZONES: AtomicU32 = AtomicU32::new(0);
 
 /// The longest single sleep of one `pace` call (the TP proxy watchdog fires after 10 s of unmatched debt).
 pub const MAX_SLEEP: Duration = Duration::from_secs(2);
@@ -48,6 +48,7 @@ const MAX_LEAD_DC: u32 = 40;
 /// A gap longer than this since the previous call was not GPU work (an idle server): no pacing debt.
 const WORK_GAP: Duration = Duration::from_secs(2);
 
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 fn zone_paths() -> Vec<std::path::PathBuf> {
     let mut v = Vec::new();
     if let Ok(rd) = std::fs::read_dir("/sys/class/thermal") {
@@ -61,6 +62,7 @@ fn zone_paths() -> Vec<std::path::PathBuf> {
 }
 
 /// Hottest of the given zone files in deci-degrees C (None when nothing is readable).
+#[cfg(any(test, not(all(windows, target_arch = "aarch64"))))]
 fn read_hottest(paths: &[std::path::PathBuf]) -> Option<u32> {
     let mut best: Option<i64> = None;
     for p in paths {
@@ -110,8 +112,7 @@ pub fn start() -> bool {
     let mut hard = opt(crate::opt!("thermal-hard-c")).and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(90.0);
     if guard == "off" {
         STATE.store(1, Relaxed);
-        crate::reprintln!("[thermal] guard OFF (--thermal-guard off): GPU work is never paced for temperature; \
-                           a GB10 can power itself off under sustained prefill");
+        crate::reprintln!("[thermal] guard OFF (--thermal-guard off): GPU work is never paced for temperature");
         return false;
     }
     if hard <= soft {
@@ -123,11 +124,20 @@ pub fn start() -> bool {
         hard = 95.0;
         if soft >= hard { soft = hard - 4.0; }
     }
-    let paths = zone_paths();
-    let first = read_hottest(&paths);
-    let Some(t0) = first else {
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    let (source, read) = ("NVML GPU sensor on the serving CUDA adapter".to_string(), || {
+        extern "C" { fn velo_n1x_gpu_temperature_c() -> i32; }
+        let c = unsafe { velo_n1x_gpu_temperature_c() };
+        (1..150).contains(&c).then(|| c as u32 * 10)
+    });
+    #[cfg(not(all(windows, target_arch = "aarch64")))]
+    let (source, read) = {
+        let paths = zone_paths();
+        (format!("hottest of {} board zones under /sys/class/thermal", paths.len()), move || read_hottest(&paths))
+    };
+    let Some(t0) = read() else {
         STATE.store(1, Relaxed);
-        crate::reprintln!("[thermal] guard OFF: no readable thermal zone under /sys/class/thermal (nothing to regulate on)");
+        crate::reprintln!("[thermal] guard OFF: no valid reading from {source}");
         return false;
     };
     SOFT_DC.store((soft * 10.0).round() as u32, Relaxed);
@@ -135,15 +145,20 @@ pub fn start() -> bool {
     HOT_DC.store(t0, Relaxed);
     EFF_DC.store(t0, Relaxed);
     PEAK_DC.store(t0, Relaxed);
-    ZONES.store(paths.len() as u32, Relaxed);
     let spawned = std::thread::Builder::new().name("thermal".into()).spawn(move || {
         // the median of the last three readings (750 ms): a single-sample zone glitch (seen on GB10: 93 C -> 76 C in one
         // second with nothing running) never pauses work; real heating persists across samples and passes
         let mut last = [t0; 3];
         let mut hist = [t0; 9]; // filtered readings of the last 2 s (250 ms apart)
         let mut i = 0usize;
+        let mut missed = 0u32;
         loop {
-            if let Some(t) = read_hottest(&paths) {
+            if let Some(t) = read() {
+                if missed >= 8 {
+                    last.fill(t);
+                    hist.fill(t);
+                    crate::reprintln!("[thermal] sensor readings resumed at {:.1} C", t as f64 / 10.0);
+                }
                 last[i % 3] = t;
                 let mut s = last; s.sort_unstable();
                 let med = s[1];
@@ -153,6 +168,16 @@ pub fn start() -> bool {
                 HOT_DC.store(med, Relaxed);
                 PEAK_DC.fetch_max(med, Relaxed);
                 EFF_DC.store(med + lead_dc(old, med), Relaxed);
+                if missed >= 8 { STATE.store(2, Relaxed); }
+                missed = 0;
+            } else {
+                missed = missed.saturating_add(1);
+                if missed == 8 {
+                    HOT_DC.store(0, Relaxed);
+                    EFF_DC.store(0, Relaxed);
+                    STATE.store(1, Relaxed);
+                    crate::reprintln!("[thermal] pacing suspended after 8 missed sensor readings, retrying");
+                }
             }
             std::thread::sleep(Duration::from_millis(250));
         }
@@ -163,9 +188,8 @@ pub fn start() -> bool {
         return false;
     }
     STATE.store(2, Relaxed);
-    crate::reprintln!("[thermal] guard on: GPU work is paced from {soft:.0} C and held at {hard:.0} C (hottest of {} \
-                       board zones, now {:.1} C; --thermal-soft-c / --thermal-hard-c, --thermal-guard off disables)",
-                      ZONES.load(Relaxed), t0 as f64 / 10.0);
+    crate::reprintln!("[thermal] guard on: GPU work is paced from {soft:.0} C and held at {hard:.0} C ({source}, now {:.1} C; \
+                       --thermal-soft-c / --thermal-hard-c, --thermal-guard off disables)", t0 as f64 / 10.0);
     true
 }
 

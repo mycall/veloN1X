@@ -45,7 +45,10 @@ impl FwdModel {
     pub(crate) fn load_tp_with_mtp(pack_dir: &str, width: usize, max_pos: usize, tp: Option<xtp::TpAttach>, load_mtp: bool) -> Result<Arc<FwdModel>> {
         let mut phase_start = std::time::Instant::now();
         let mut finish_phase = |name: &str| {
-            crate::dprintln!("[boot] loader {name} {:.3}s", phase_start.elapsed().as_secs_f64());
+            let secs = phase_start.elapsed().as_secs_f64();
+            if crate::boot_report::debug() || (cfg!(windows) && secs >= 1.0) {
+                crate::rprintln!("[boot] loader {name} {secs:.3}s");
+            }
             phase_start = std::time::Instant::now();
         };
         // Public PR #21: every later packing of max_pos (the QSA geometry word, rdim_mp) relies on this.
@@ -109,8 +112,11 @@ impl FwdModel {
         let ple_eos: i32 = if fxp.is_some() { cfg.eos_token_id as i32 } else { 248046 };
         finish_phase("pack metadata");
         let dev = CudaDevice::new(0).context("CudaDevice::new(0)")?;
+        finish_phase("CUDA device");
         crate::exl3_bench::load_module_pub(&dev)?;
+        finish_phase("EXL3 CUDA module");
         if fxp.is_some() { fp4l_fwd::load_module(&dev)?; } // FP4L: gpu_fp4l + its KERNEL_BUILD_ID handshake
+        finish_phase("FP4L CUDA module and handshake");
         // A5 WP20: log the MoE expert-path plan for this model + verify the pinned suh sequence
         // eagerly (before any graph capture can be the first eligible call).
         wp20_announce(&dev, &cfg);
@@ -135,6 +141,7 @@ impl FwdModel {
 
         // TUNE T0 (§14.1): the gpu_batch half of the EXL3 stale-kernel handshake.
         tune::assert_gpu_batch_build_id(&dev).context("EXL3 kernel handshake (gpu_batch)")?;
+        finish_phase("GPU batch module and remaining kernel setup");
         let h = cfg.hidden_size;
 
         let mut plain: BTreeMap<String, PlainTensor> = BTreeMap::new();
@@ -463,7 +470,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
             dev.htod_sync_copy(&decoded)?
         };
 
-        finish_phase("CUDA modules and loader setup");
+        finish_phase("shard headers and embedding setup");
         let mut layers = Vec::new();
         // S-A3-i: per-full-attn-layer raw-key planes, in layer order (attn layers only).
         let mut qsa_keys_vec: Vec<CudaSlice<u16>> = Vec::new();

@@ -7,12 +7,55 @@
 #include <wrl/client.h>
 #include <cuda.h>
 #include <cuda_runtime_api.h>
+#include <nvml.h>
 #include <stdint.h>
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
 
 #include "n1x_budget.h"
+
+// Bind NVML to the serving thread's CUDA device once. The sampler thread can
+// then read its sensor without creating a second CUDA context or polling an NPU.
+class GpuThermometer {
+    HMODULE library = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    decltype(&nvmlDeviceGetTemperatureV) temperature = nullptr;
+    decltype(&nvmlShutdown) shutdown = nullptr;
+    nvmlDevice_t gpu = nullptr;
+    bool initialized = false;
+
+public:
+    GpuThermometer() {
+        if (!library) return;
+        auto init = reinterpret_cast<decltype(&nvmlInit_v2)>(GetProcAddress(library, "nvmlInit_v2"));
+        auto lookup = reinterpret_cast<decltype(&nvmlDeviceGetHandleByPciBusId_v2)>(
+            GetProcAddress(library, "nvmlDeviceGetHandleByPciBusId_v2"));
+        temperature = reinterpret_cast<decltype(temperature)>(GetProcAddress(library, "nvmlDeviceGetTemperatureV"));
+        shutdown = reinterpret_cast<decltype(shutdown)>(GetProcAddress(library, "nvmlShutdown"));
+        int device;
+        char bus[32];
+        if (!init || !lookup || !temperature || !shutdown || cudaGetDevice(&device) != cudaSuccess ||
+            cudaDeviceGetPCIBusId(bus, sizeof(bus), device) != cudaSuccess || init() != NVML_SUCCESS) return;
+        initialized = true;
+        if (lookup(bus, &gpu) != NVML_SUCCESS) gpu = nullptr;
+    }
+    ~GpuThermometer() {
+        if (initialized) shutdown();
+        if (library) FreeLibrary(library);
+    }
+    int celsius() const {
+        nvmlTemperature_t reading{};
+        reading.version = nvmlTemperature_v1;
+        reading.sensorType = NVML_TEMPERATURE_GPU;
+        if (!gpu || temperature(gpu, &reading) != NVML_SUCCESS) return -1;
+        return reading.temperature;
+    }
+};
+
+extern "C" int velo_n1x_gpu_temperature_c() {
+    static const GpuThermometer sensor;
+    return sensor.celsius();
+}
 
 extern "C" int velo_n1x_host_memory(uint64_t* available, uint64_t* commit) {
     PERFORMANCE_INFORMATION perf{};
