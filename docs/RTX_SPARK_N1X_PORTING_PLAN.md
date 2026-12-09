@@ -190,9 +190,9 @@ powershell -NoProfile -ExecutionPolicy RemoteSigned -File scripts/run_n1x.ps1
 
 To embed an offline-assembled FP4L image, build with `scripts\build_n1x.cmd build cubin`. The resulting executable also embeds PTX. Auto mode tries the cubin on compute capability 12.1 and falls back to PTX on a load error. A kernel build-ID mismatch is fatal. Use `-Fp4lImage cubin` or `-Fp4lImage ptx` with the launcher to verify each path. The offline receipt covers the stamped PTX bytes, assembler version, target and optimization flags, and checks the assembled image's SHA-256 before reuse. The default build uses PTX. [Build](../build.rs) · [Runtime loader](../src/exl3_forward/fp4l_fwd/mod.rs)
 
-With both local packs and the Flash-Next draft installed, `.\scripts\run_n1x.ps1` selects DotH, Concurrent and DFlash2. It serves four lanes on `127.0.0.1:9000` with a configured 65,536-token window per lane, a 512-token generation limit, packed speculative verification and graph precapture. If the external draft is absent it uses bundled DotH MTP. If the DotH sidecar is absent it selects Base for plain decode.
+With both local packs and the Flash-Next draft installed, `.\scripts\run_n1x.ps1` selects DotH, Concurrent and DFlash2. It serves four lanes on `127.0.0.1:9000` with a configured 65,536-token window per lane, packed speculative verification and graph precapture. If the external draft is absent it uses bundled DotH MTP. If the DotH sidecar is absent it selects Base for plain decode.
 
-`.\scripts\run_qwen38fn.ps1` defaults to the exact `Qwen3.8-Flash-Next-FP4-Local` directory with four lanes and plain decode. For bundled MTP alone, use `.\scripts\run_n1x.ps1 -Model DotH`. Use `-Profile Smoke` for one lane, a 4,096-token window and a 128-token generation limit.
+`.\scripts\run_qwen38fn.ps1` defaults to the exact `Qwen3.8-Flash-Next-FP4-Local` directory with four lanes and plain decode. In the Concurrent profile, chat requests that omit an output limit can generate until the model stops or the remaining context fills. Clients can set `max_completion_tokens` for a shorter answer. The local Flash-Next template defaults to xhigh reasoning and the pack supplies temperature 1, top-p 0.95 and top-k 20. For bundled MTP alone, use `.\scripts\run_n1x.ps1 -Model DotH`. Use `-Profile Smoke` for one lane, a 4,096-token window and a 128-token generation limit.
 
 For another engine-supported model, use `.\scripts\run_n1x.ps1 -ModelDir 'D:\models\my-model'` or `-Model 'my-model' -ModelsRoot 'D:\models'`. This path passes the directory to the native engine and leaves model-specific options at engine defaults. To set native options, pass a PowerShell array such as `-EngineArgs @('--max-batch','1','--max-seq-len','4096')`. Windows serving support depends on the engine's loader for that pack.
 
@@ -224,7 +224,7 @@ $body = @{
 (Invoke-RestMethod "$url/v1/chat/completions" -Method Post -ContentType 'application/json' -Body $body).choices[0]
 ```
 
-For four lanes, start the concurrent profile. Select `-Model Base` for plain decode or `-Model DotH` for packed speculative decode. Both use a 65,536-token window per lane, a 512-token output cap, SSD-backed PLE and disabled prefix caching. The launcher binds to localhost.
+For four lanes, start the concurrent profile. Select `-Model Base` for plain decode or `-Model DotH` for packed speculative decode. Both use a 65,536-token window per lane, SSD-backed PLE and disabled prefix caching. The launcher binds to localhost.
 
 ```powershell
 .\scripts\run_n1x.ps1 -Model DotH -Profile Concurrent -DumpTokens

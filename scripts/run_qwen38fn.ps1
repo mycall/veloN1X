@@ -66,7 +66,8 @@ if ($Mode -eq 'Probe') {
     $params += @('--server','--host','127.0.0.1','--port',"$Port",'--ple-ram','ssd','--gpu-wait','block')
     if ($Profile -eq 'Concurrent') {
         $packLanes = if ($Model -eq 'DotH' -and !$DisableMtp) { 'on' } else { 'off' }
-        $params += @('--max-batch','4','--max-seq-len','65536','--max-tokens','512','--prefix-cache','off',
+        # The chat API uses the remaining context when the client omits its output budget.
+        $params += @('--max-batch','4','--max-seq-len','65536','--prefix-cache','off',
             '--prefix-ckpt-mem-gb','0','--graph-precapture','on','--lane-pack',$packLanes,
             '--prefill-chunk','1024','--prefill-interleave','2')
     } elseif ($Profile -eq 'Benchmark') {
