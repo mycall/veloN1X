@@ -1,18 +1,26 @@
 [CmdletBinding(DefaultParameterSetName = 'Fused')]
 param(
-    [ValidateSet('Base', 'DotH')] [string] $Model = 'Base',
+    [ValidateSet('Auto', 'Base', 'DotH')] [string] $Model = 'Auto',
     [string] $ModelsRoot = (Join-Path $env:USERPROFILE 'models'),
     [ValidateRange(1, 65535)] [int] $Port = 9000,
-    [ValidateSet('Smoke','Benchmark','Concurrent')] [string] $Profile = 'Smoke',
+    [ValidateSet('Smoke','Benchmark','Concurrent')] [string] $Profile = 'Concurrent',
     [switch] $DisableMtp,
     [switch] $DumpTokens,
     [Parameter(ParameterSetName = 'Fused')] [switch] $FuseExpertGate,
     [ValidateSet('auto','ptx','cubin')] [string] $Fp4lImage = 'auto',
     [ValidateSet('Serve', 'Probe', 'Preflight')] [string] $Mode = 'Serve',
-    [Parameter(ParameterSetName = 'Unfused')] [switch] $DisableExpertGateFusion
+    [Parameter(ParameterSetName = 'Unfused')] [switch] $DisableExpertGateFusion,
+    [switch] $DFlash2
 )
 $ErrorActionPreference = 'Stop'
 $name = 'Qwen3.8-Flash-Next-FP4-Local'
+$sidecar = 'mtp-doth-2.6bpw.safetensors'
+if ($Model -eq 'Auto') {
+    $Model = if (Test-Path -LiteralPath (Join-Path $ModelsRoot "$name-DotH-MTP/$sidecar") -PathType Leaf) { 'DotH' } else { 'Base' }
+}
+if ($DFlash2 -and $DisableMtp) { throw 'DFlash2 requires speculation. Remove -DisableMtp to use the external draft.' }
+if ($DFlash2 -and $Mode -eq 'Probe') { throw 'The FP4L GPU probe checks only the target model. Use -DFlash2 -Profile Smoke to exercise the draft.' }
+if ($DFlash2 -and !$PSBoundParameters.ContainsKey('Profile')) { $Profile = 'Smoke' }
 if ($Model -eq 'DotH') { $name += '-DotH-MTP' }
 $pack = (Resolve-Path -LiteralPath (Join-Path $ModelsRoot $name)).Path
 foreach ($file in 'config.json','tokenizer.json','chat_template.jinja','model.safetensors.index.json') {
@@ -20,7 +28,14 @@ foreach ($file in 'config.json','tokenizer.json','chat_template.jinja','model.sa
 }
 $sidecarBytes = 0L
 if ($Model -eq 'DotH') {
-    $sidecarBytes = (Get-Item -LiteralPath (Join-Path $pack 'mtp-doth-2.6bpw.safetensors')).Length
+    $sidecarBytes = (Get-Item -LiteralPath (Join-Path $pack $sidecar)).Length
+}
+if ($DFlash2) {
+    $draft = (Resolve-Path -LiteralPath (Join-Path $ModelsRoot 'Qwen3.8-Flash-Next-DFlash2')).Path
+    foreach ($file in 'config.json','model.safetensors') {
+        if (!(Test-Path -LiteralPath (Join-Path $draft $file) -PathType Leaf)) { throw "Missing $file in $draft" }
+    }
+    $sidecarBytes += (Get-Item -LiteralPath (Join-Path $draft 'model.safetensors')).Length
 }
 if ($Mode -eq 'Preflight') {
     # The index is large. Parse it once and keep only the distinct relative shard paths.
@@ -32,7 +47,7 @@ if ($Mode -eq 'Preflight') {
     foreach ($shard in $shards) {
         $bytes += (Get-Item -LiteralPath (Join-Path $pack $shard)).Length
     }
-    Write-Host ('{0}: {1} indexed shards, {2:N3} GiB on disk including any selected sidecar' -f $name,$shards.Count,($bytes / 1GB))
+    Write-Host ('{0}: {1} indexed shards, {2:N3} GiB on disk including selected draft files' -f $name,$shards.Count,($bytes / 1GB))
     return
 }
 $exe = Join-Path $PSScriptRoot '..\target\aarch64-pc-windows-msvc\release\gb10_inference.exe'
@@ -67,8 +82,10 @@ try {
                 '--prefix-ckpt-mem-gb','0','--graph-precapture','off')
         }
         if ($DumpTokens) { $params += '--dump-tokens' }
-        if ($Model -eq 'Base' -or $DisableMtp) { $params += @('--mtp','off','--fp4l-mtp-sidecar','off') }
-        else { $params += @('--fp4l-mtp-sidecar','auto') }
+        if ($DFlash2) { $params += @('--spec-source','dflash2','--draft-dir',$draft) }
+        if ($DisableMtp -or ($Model -eq 'Base' -and !$DFlash2)) { $params += @('--mtp','off') }
+        $sidecarMode = if ($Model -eq 'DotH' -and !$DisableMtp) { 'auto' } else { 'off' }
+        $params += @('--fp4l-mtp-sidecar',$sidecarMode)
     }
     & $exe @params
     if ($LASTEXITCODE -ne 0) { throw "$name engine exited with code $LASTEXITCODE" }

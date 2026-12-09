@@ -185,12 +185,23 @@ From the repository root on Windows ARM64, build once with the ARM64 Rust target
 powershell -NoProfile -ExecutionPolicy RemoteSigned -File scripts/run_n1x.ps1 -Model Base -Mode Preflight
 powershell -NoProfile -ExecutionPolicy RemoteSigned -File scripts/run_n1x.ps1 -Model DotH -Mode Preflight
 powershell -NoProfile -ExecutionPolicy RemoteSigned -File scripts/run_n1x.ps1 -Model Base -Mode Probe
-powershell -NoProfile -ExecutionPolicy RemoteSigned -File scripts/run_n1x.ps1 -Model Base
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File scripts/run_n1x.ps1
 ```
 
 To embed an offline-assembled FP4L image, build with `scripts\build_n1x.cmd build cubin`. The resulting executable also embeds PTX. Auto mode tries the cubin on compute capability 12.1 and falls back to PTX on a load error. A kernel build-ID mismatch is fatal. Use `-Fp4lImage cubin` or `-Fp4lImage ptx` with the launcher to verify each path. The offline receipt covers the stamped PTX bytes, assembler version, target and optimization flags, and checks the assembled image's SHA-256 before reuse. The default build uses PTX. [Build](../build.rs) · [Runtime loader](../src/exl3_forward/fp4l_fwd/mod.rs)
 
-Use Ctrl+C to stop the foreground server, then select `-Model DotH` to use the bundled MTP sidecar. Both profiles bind to `127.0.0.1:9000` with one lane, a 4,096-token context and a 128-token generation limit. Base disables MTP. Both use SSD reads for the 26.822 GiB n-gram table. Graphs can capture lazily. The 21 indexed shard files occupy 95.174 GiB in each pack. The DotH sidecar adds 843,843,256 bytes (SHA-256 `3e268ee64627bde096323810914e75e1fafc64a0308ecc1e4f2d0b3a998baa25`). Keep only one profile running at a time.
+With no arguments, the launcher selects the DotH pack when its bundled MTP sidecar is installed and otherwise selects Base for plain decode. It serves the concurrent profile on `127.0.0.1:9000` with four lanes, a configured 65,536-token window per lane and a 512-token generation limit. DotH enables packed speculative verification and graph precapture. Use `-Profile Smoke` for one lane, a 4,096-token window and a 128-token generation limit.
+
+Use `-Model Base` for explicit plain decode or `-Model DotH -DisableMtp` for a plain control on the DotH pack. Both packs use SSD reads for the 26.822 GiB n-gram table. The 21 indexed shard files occupy 95.174 GiB in each pack. The DotH sidecar adds 843,843,256 bytes (SHA-256 `3e268ee64627bde096323810914e75e1fafc64a0308ecc1e4f2d0b3a998baa25`). Stop the foreground server with Ctrl+C before switching configurations.
+
+To use the external `Qwen3.8-Flash-Next-DFlash2` draft, pass `-DFlash2` with either target pack. The switch selects the one-lane Smoke profile unless you set `-Profile` explicitly.
+
+```powershell
+.\scripts\run_n1x.ps1 -Model DotH -DFlash2
+.\scripts\run_n1x.ps1 -Model Base -DFlash2
+```
+
+Each command starts a separate server. On the 96 GB N1X, both targets loaded the Flash-Next draft with SHA-256 `d6723f2a359eaf33ec0c95f22ae8edda896774020c552296a85e1913b4d3186f`. Each served four DFlash2 rounds, accepted 25 draft tokens and recorded zero fallback rounds on one greedy request to list the integers 1 through 10. Both answers matched the DotH MTP control. The boot banner reports `spec=dflash2`. Increases in `exl3_df2_rounds_total` and `exl3_df2_tokens_accepted_total` on `/metrics` confirm that the external draft contributed to generation. These checks cover single-client operation at 4,096 configured context.
 
 With the server running, send the greedy smoke request from a second PowerShell window.
 
