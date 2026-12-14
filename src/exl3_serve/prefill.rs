@@ -380,7 +380,13 @@ impl Exl3Scheduler {
             // lane's first speculative round after the prefill.
             if self.paused_pf.is_none() {
                 if let Some(round) = self.df2.as_mut() {
-                    self.model.df2_prime_window(round, pos, end - pos)?;
+                    // With no intervening consumer, later chunks overwrite
+                    // this entire window before the first draft can read it.
+                    // Keep eager priming when a lane can run between chunks.
+                    use crate::dflash2::round::{prime, ring};
+                    if prime::needs_prime(n - end, ring(), n_dec != 0 || queue.is_some()) {
+                        self.model.df2_prime_window(round, pos, end - pos)?;
+                    }
                 }
             }
             if aligned && sys_split.map_or(true, |se| end <= se || se % c == 0 || realign) {

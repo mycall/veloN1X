@@ -88,6 +88,11 @@ messages = [dict(role="system", content="Read the provided Rust source. Answer e
 results = []
 for i, (question, expected) in enumerate(questions):
     messages.append(dict(role="user", content=(context + "\n" if i == 0 else "") + question))
+    if i == 0 and baseline is not None:
+        digest = hashlib.sha256(json.dumps(messages).encode()).hexdigest()
+        if digest != baseline[0]["messages_sha256"]:
+            raise RuntimeError("Initial prompt differs from reference. Use --source-dir with the "
+                               "same source snapshot and check --long-source on both runs.")
     row = chat(messages)
     try:
         answer = json.loads(row["text"])

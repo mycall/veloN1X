@@ -248,8 +248,8 @@ impl Df2Round {
         true
     }
 
-    /// S5F — engine prompt-prime: inject `n` tap columns at ONE large M (the whole prefill
-    /// window) via the S3F tiled GEMM, instead of n/8 skinny-M chunks. `taps` is the prefill
+    /// S5F — engine prompt-prime: inject the live suffix of `n` tap columns at ONE large M
+    /// via the S3F tiled GEMM, instead of n/8 skinny-M chunks. `taps` is the prefill
     /// capture buffer `[TAP_CONCAT_DIM, n]` col-major bf16 (the same per-layer-row layout as the
     /// sink's staging), cols [0, n) = the window's taps. Positions are ABSOLUTE
     /// `[pos_start, pos_start+n)`; ring write rows `pos % ring()`. Sets `nprev = pos_start + n`.
@@ -262,6 +262,13 @@ impl Df2Round {
                 pos_start, pos_start + n - 1, self.max_c);
         let ring = ring();
 
+        // A wide prefill can span the ring several times. Only its newest
+        // revolution survives. Launching all rows would race modulo aliases
+        // in write_kv_b (and in the optional delta scatter).
+        let cols = prime::live_columns(n, ring);
+        let pos_start = pos_start + cols.start;
+        let n = cols.len();
+        let taps_ptr = d(taps) + (cols.start * tap_concat_dim() * std::mem::size_of::<bf16>()) as u64;
         let pos: Vec<i32> = (0..n).map(|j| (pos_start + j) as i32).collect();
         let wrow: Vec<i32> = (0..n).map(|j| ((pos_start + j) % ring) as i32).collect();
         // slot ids are ALL ZERO (single-slot ring) but `write_kv_b` indexes slot_ids[b] for
@@ -278,7 +285,7 @@ impl Df2Round {
         // fc + hidden_norm at M=n (one weight read for the whole window).
         let th_raw = self.dev.alloc_zeros::<bf16>(hidden() * n).context("prime th_raw")?;
         let th = self.dev.alloc_zeros::<bf16>(hidden() * n).context("prime th")?;
-        self.gemm_tiled(&th_raw, self.fc_prime(), d(taps), hidden(), tap_concat_dim(), n);
+        self.gemm_tiled(&th_raw, self.fc_prime(), taps_ptr, hidden(), tap_concat_dim(), n);
         self.rmsnorm(&th, &th_raw, &self.glob.hidden_norm, hidden(), n);
 
         // DWarp-v1: prime delta_ring for positions [pos_start .. pos_start + n).
@@ -287,7 +294,7 @@ impl Df2Round {
             let d_raw = self.dev.alloc_zeros::<bf16>(hidden() * n).context("prime dwarp delta_raw")?;
             let d_tmp = self.dev.alloc_zeros::<bf16>(dr * n).context("prime dwarp delta_tmp")?;
             klaunch!(self, "dwarp_tap_delta_norm_b", (n as u32, 1, 1), (256, 1, 1), 0,
-                (d(&d_raw), d(taps), hidden() as i32, tap_concat_dim() as i32,
+                (d(&d_raw), taps_ptr, hidden() as i32, tap_concat_dim() as i32,
                  tap_layers().len() as i32, n as i32, fbits(rms_eps())));
             self.gemm_tiled(&d_tmp, &dw.delta_down, d(&d_raw), dr, hidden(), n);
             klaunch!(self, "dwarp_delta_scatter_b", grid(n * dr), (256, 1, 1), 0,

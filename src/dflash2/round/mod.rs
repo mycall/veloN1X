@@ -59,6 +59,7 @@ use crate::dflash2::{block, levels, conv_group, conv_groups, conv_kernel, head_d
 
 /// The ring depth (the sliding window; all 5 layers `sliding_attention`).
 pub fn ring() -> usize { crate::dflash2::sliding_window() } // 2048 for both shipped artifacts
+pub(crate) mod prime;
 /// Ring KV stride: ring rows + the 8 block rows above them.
 /// Ring KV stride = ring() + the live draft block (2056 at block 8, 2064 at block 16).
 /// Runtime, not const: the ring row count is indexed by block position.

@@ -902,3 +902,38 @@ took 1.725 seconds through completion with reuse versus 101.241 seconds
 without. The uncached run logged thermal pacing. This single conversation
 checks prompt-end reuse on an uninterrupted lane. Eviction, edits to the
 original source and concurrent clients remain separate workloads.
+
+### DFlash2 sliding-window priming
+
+The local draft model has a 2,048-position ring. One 4,096-row prefill
+launch previously gave two writers the same destination for every ring
+position. Project only the newest 2,048 captured rows in a wide chunk,
+including the corresponding absolute positions for RoPE. For a solo prefill
+with no queue, skip whole chunks when at least one full ring of newer rows
+will follow. This leaves the target model's context and attention unchanged.
+
+Run the CPU regression with `rustc --edition=2021 --test
+src/dflash2/round/prime.rs -o target/test_df2_prime.exe` and then execute
+that binary. It compares the final ring against sequential writes for 147
+combinations of starting position, width and length.
+
+Single cold `--sampled --cells 1x131072` request per fresh Interactive
+server, k=3 replay, using the same plain reference as above.
+
+| Release | Chunk | First content (s) | Decode tok/s | Output tok/s including prompt |
+|---|---:|---:|---:|---:|
+| Before | 3,072 | 81.334 | 30.76 | 5.23 |
+| Before | 4,096 | 78.174 | 31.09 | 5.41 |
+| Live suffix | 4,096 | 74.813 | 31.29 | 5.62 |
+
+All three matched the plain prompt, text and 512 output IDs. Both 4,096-row
+runs accepted 241 DFlash2 tokens with zero MTP fallbacks. Thermal pacing
+messages fell from four to one, so the 3.36 s first-content difference is
+an observation from one pair of runs, with temperature as a confounder.
+
+The seven-file Rust test used a snapshot from `1741f33`. All three graded
+answers and token traces matched the uncached reference. First content took
+62.023 s, 0.366 s and 0.461 s with prefix reuse enabled. Eight simultaneous
+4K prompts reached 57.87 aggregate output tok/s including prefill and matched
+all 4,096 plain token IDs. This is essentially flat against the previous
+57.98 tok/s run.
