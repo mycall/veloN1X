@@ -34,7 +34,22 @@ All six cases matched every FP16 output bit, both for prepared routes and after 
 | 512 | 1 | 6043 | 5919 | 6332 |
 | 512 | 4 | 7480 | 7314 | 7729 |
 
-Only the 32-row cases improved with the handoff included. Keep the separate serving paths. A future experiment could consume compact rows in the weighted reduction.
+Only the 32-row cases improved with the handoff included. The server keeps the separate paths.
+
+## Consuming compact rows in the weighted sum
+
+The `--combine` experiment starts one step earlier, with contiguous expert IDs, weights and input activations. It uses the N1X rank, offsets and scatter kernels to build the compact row indices. In the mixed arm the decode row follows the prompt rows. The existing weighted sum reads the compact down output directly, so no separate merge or split kernel is needed. A synthetic nonzero shared-expert contribution is identical in all arms.
+
+The control uses the original down projection. The second arm skips empty 16-row groups in the down projection, keeping decode separate. The third arm uses that same optimization and incorporates the decode row. All three use MT4 for the prompt, including the small cases, to hold the tile geometry constant. The probe checked every mixed expert output against the control and compared the final FP16 sums of all three arms bit for bit. All four cases passed on 2026-12-13. The original gate and down experiments also passed all six cases each.
+
+| Prompt rows | Separate, original down (µs) | Separate, partial tiles (µs) | Mixed, partial tiles (µs) | Time saved by mixing |
+|---:|---:|---:|---:|---:|
+| 32 | 3,500 | 2,699 | 2,626 | 2.7% |
+| 256 | 6,803 | 5,516 | 5,437 | 1.4% |
+| 512 | 7,223 | 5,954 | 5,884 | 1.2% |
+| 1,024 | 6,659 | 6,185 | 6,056 | 2.1% |
+
+Each cell is the median of six rotating CUDA-event measurements, ten invocations each. The last column compares the two partial-tile arms. Most of the measured improvement came from skipping empty groups, which is now enabled in the [N1X serving path](N1X_CONTEXT_LIMITS.md). Mixing saved another 69–129 µs per layer in these synthetic cases. The probe assumes both streams already have adjacent activations and routing decisions. It excludes the work to bring two requests to the same layer, model state management, and the shared expert's own projection. These results do not establish a serving gain from mixing.
 
 ## Reproduce
 
@@ -47,4 +62,5 @@ if ($LASTEXITCODE) { throw 'Probe compilation failed' }
 $env:PATH = "$env:CUDA_PATH/bin/arm64;$env:CUDA_PATH/bin;$env:PATH"
 & ./target/n1x-mixed-expert/probe.exe
 & ./target/n1x-mixed-expert/probe.exe --down
+& ./target/n1x-mixed-expert/probe.exe --combine
 ```

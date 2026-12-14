@@ -42,6 +42,7 @@ struct Plan {
                 tiles.push_back(start / (16 * mt));
             }
         }
+        offsets.push_back(static_cast<int>(rows.size())); // xf_route_offsets writes the sentinel
     }
 };
 
@@ -96,18 +97,23 @@ __global__ void split_projection(int width, const __half* joint, const int* offs
     }
 }
 
-static void probe(bool down, int prompt, int mt, const Buffer<uint8_t>& weights, const Buffer<uint8_t>& scales,
+static void probe(bool down, bool combine, int prompt, int mt, const Buffer<uint8_t>& weights, const Buffer<uint8_t>& scales,
                   const Buffer<float>& gains, std::mt19937& random) {
     std::vector<std::vector<int>> routes(experts);
+    std::vector<int> selections;
     std::vector<int> permutation(experts);
     std::iota(permutation.begin(), permutation.end(), 0);
     for (int row = 0; row < prompt; ++row) {
         std::shuffle(permutation.begin(), permutation.end(), random);
-        for (int j = 0; j < picks; ++j) routes[permutation[j]].push_back(row);
+        for (int j = 0; j < picks; ++j) {
+            routes[permutation[j]].push_back(row);
+            selections.push_back(permutation[j]);
+        }
     }
     Plan before(routes, mt);
     std::shuffle(permutation.begin(), permutation.end(), random);
     std::vector<int> decode(permutation.begin(), permutation.begin() + picks);
+    selections.insert(selections.end(),decode.begin(),decode.end());
     for (int e : decode) routes[e].push_back(prompt);
     Plan after(routes, mt);
     DevicePlan separate(before), mixed(after);
@@ -123,15 +129,37 @@ static void probe(bool down, int prompt, int mt, const Buffer<uint8_t>& weights,
     check(cudaMemset(dec.ptr, 0xa5, picks*width*2));
     check(cudaMemset(joint.ptr, 0x5a, after.rows.size()*width*2));
     Buffer<int> tile_capacity(2*(separate.blocks+picks));
+    // The combine experiment starts with contiguous router outputs. Build
+    // compact indices directly, then consume them in top-k selection order.
+    const int total = (prompt+1)*picks;
+    Buffer<int> ids(selections), cand(total), eidx(total), workspace(((total+255)/256)*experts);
+    std::vector<int> slots(experts,-1);
+    for (int i=0;i<picks;++i) slots[decode[i]]=i;
+    Buffer<int> slotmap(slots);
+    std::vector<float> wts(total), gate(prompt+1);
+    std::mt19937 routing_rng(1023);
+    for (auto& g : gate) g = (routing_rng()%1000)*0.001f;
+    for (auto& w : wts) w = (1+routing_rng()%199)*0.001f;
+    Buffer<float> route_weights(wts), shared_gate(gate);
+    Buffer<__half> result(activations.size());
     auto run = [&](int variant) {
-        const bool merge = variant != 0;
+        const bool merge = combine ? variant == 2 : variant != 0;
         auto& p = merge ? mixed : separate;
         auto* out = merge ? joint.ptr : pf.ptr;
         auto* y = down ? (merge ? joint_mid.ptr : pf_mid.ptr) : out;
         auto* d = down ? dec_mid.ptr : dec.ptr;
         auto* tiles = p.tiles.ptr;
         int blocks = p.blocks;
-        if (variant == 2) {
+        if (combine) {
+            const int r = (prompt + int(merge))*picks, chunks = (r+255)/256;
+            const int occupied = std::min(r, experts);
+            blocks = occupied + (r-occupied)/(16*mt);
+            xf_route_rank<<<chunks,256>>>(ids.ptr,cand.ptr,workspace.ptr,r,experts);
+            xf_route_offsets<<<1,512>>>(workspace.ptr,p.counts.ptr,p.offsets.ptr,tiles,p.ntiles.ptr,
+                chunks,experts,16*mt);
+            xf_route_scatter<<<chunks,256>>>(ids.ptr,cand.ptr,workspace.ptr,p.offsets.ptr,p.rows.ptr,eidx.ptr,
+                r,experts,picks);
+        } else if (variant == 2) {
             // A decode token can add at most one tile per selected expert.
             // No device-to-host readback of the resulting tile count.
             blocks = separate.blocks + picks;
@@ -160,6 +188,9 @@ static void probe(bool down, int prompt, int mt, const Buffer<uint8_t>& weights,
             if (mt == 1) {
                 xf_nv4_tiles_m1<<<dn_grid,256>>>(w,sc,gains.ptr,y,nullptr,out,tiles,p.ntiles.ptr,
                     p.offsets.ptr,p.counts.ptr,kn,nm);
+            } else if (combine && variant != 0) {
+                xf_nv4_down_tc<<<dn_grid,256>>>(w,sc,gains.ptr,y,nullptr,out,tiles,p.ntiles.ptr,
+                    p.offsets.ptr,p.counts.ptr,kn,nm);
             } else {
                 xf_nv4_tc<<<dn_grid,256>>>(w,sc,gains.ptr,y,nullptr,out,tiles,p.ntiles.ptr,
                     p.offsets.ptr,p.counts.ptr,kn,nm);
@@ -167,11 +198,32 @@ static void probe(bool down, int prompt, int mt, const Buffer<uint8_t>& weights,
             if (!merge) xf_nv4_moe<<<dim3(hidden/64,picks),128>>>(w,sc,gains.ptr,d,intermediate,
                 dec.ptr,idx.ptr,active.ptr,1,intermediate,hidden,hidden);
         }
-        if (variant == 2) split_projection<<<experts,128>>>(width,joint.ptr,p.offsets.ptr,p.counts.ptr,
+        if (combine) {
+            const int n = prompt + int(merge);
+            // Use the input as a nonzero stand-in for the shared expert's output.
+            xf_sg_combine<<<dim3(n,hidden/256),256>>>(result.ptr,out,x.ptr,cand.ptr,route_weights.ptr,
+                nullptr,shared_gate.ptr,picks,hidden,n);
+            if (!merge) xf_sg_combine<<<dim3(1,hidden/256),256>>>(result.ptr+prompt*hidden,dec.ptr,
+                x.ptr+prompt*hidden,idx.ptr,route_weights.ptr+prompt*picks,slotmap.ptr,
+                shared_gate.ptr+prompt,picks,hidden,1);
+        } else if (variant == 2) split_projection<<<experts,128>>>(width,joint.ptr,p.offsets.ptr,p.counts.ptr,
             separate.offsets.ptr,separate.counts.ptr,idx.ptr,pf.ptr,dec.ptr);
         check(cudaGetLastError());
     };
-    run(0); run(1);
+    if (combine) {
+        std::vector<uint16_t> ref(activations.size()), actual(ref.size());
+        for (int v=0;v<3;++v) {
+            check(cudaMemset(result.ptr,0x33+v,actual.size()*2));
+            run(v);
+            check(cudaMemcpy(actual.data(),result.ptr,actual.size()*2,cudaMemcpyDeviceToHost));
+            if (v==0) ref=actual;
+            if (actual != ref) {
+                std::fprintf(stderr,"combine mismatch prompt=%d MT=%d variant=%d\n",prompt,mt,v);
+                std::exit(1);
+            }
+        }
+    }
+    run(0); run(combine ? 2 : 1);
     std::vector<uint16_t> a(before.rows.size()*width), b(picks*width), c(after.rows.size()*width);
     check(cudaMemcpy(a.data(),pf.ptr,a.size()*2,cudaMemcpyDeviceToHost));
     check(cudaMemcpy(b.data(),dec.ptr,b.size()*2,cudaMemcpyDeviceToHost));
@@ -186,16 +238,18 @@ static void probe(bool down, int prompt, int mt, const Buffer<uint8_t>& weights,
             }
         }
     }
-    check(cudaMemset(pf.ptr,0xa5,a.size()*2));
-    check(cudaMemset(dec.ptr,0x5a,b.size()*2));
-    check(cudaMemset(joint.ptr,0x33,c.size()*2));
-    run(2);
-    std::vector<uint16_t> actual_pf(a.size()), actual_dec(b.size());
-    check(cudaMemcpy(actual_pf.data(),pf.ptr,a.size()*2,cudaMemcpyDeviceToHost));
-    check(cudaMemcpy(actual_dec.data(),dec.ptr,b.size()*2,cudaMemcpyDeviceToHost));
-    if (actual_pf != a || actual_dec != b) {
-        std::fprintf(stderr,"handoff mismatch prompt=%d MT=%d\n",prompt,mt);
-        std::exit(1);
+    if (!combine) {
+        check(cudaMemset(pf.ptr,0xa5,a.size()*2));
+        check(cudaMemset(dec.ptr,0x5a,b.size()*2));
+        check(cudaMemset(joint.ptr,0x33,c.size()*2));
+        run(2);
+        std::vector<uint16_t> actual_pf(a.size()), actual_dec(b.size());
+        check(cudaMemcpy(actual_pf.data(),pf.ptr,a.size()*2,cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(actual_dec.data(),dec.ptr,b.size()*2,cudaMemcpyDeviceToHost));
+        if (actual_pf != a || actual_dec != b) {
+            std::fprintf(stderr,"handoff mismatch prompt=%d MT=%d\n",prompt,mt);
+            std::exit(1);
+        }
     }
     cudaEvent_t start, stop;
     check(cudaEventCreate(&start)); check(cudaEventCreate(&stop));
@@ -215,7 +269,8 @@ static void probe(bool down, int prompt, int mt, const Buffer<uint8_t>& weights,
 }
 
 int main(int argc, char** argv) {
-    const bool down = argc == 2 && std::string(argv[1]) == "--down";
+    const bool combine = argc == 2 && std::string(argv[1]) == "--combine";
+    const bool down = combine || (argc == 2 && std::string(argv[1]) == "--down");
     if (argc > 1 && !down) return 2;
     std::mt19937 random(8021);
     size_t n = size_t(experts)*intermediate*hidden;
@@ -226,6 +281,11 @@ int main(int argc, char** argv) {
     std::vector<float> g(3*experts);
     for(auto& v:g) v=0.03f+float(random()%997)*0.0001f;
     Buffer<uint8_t> weights(w), scales(s); Buffer<float> gains(g);
-    std::puts("prompt_rows,mt,pair,separate_us,mixed_us,with_handoff_us");
-    for (int rows : {32, 256, 512}) for (int mt : {1,4}) probe(down,rows,mt,weights,scales,gains,random);
+    if (combine) {
+        std::puts("prompt_rows,mt,pair,separate_full_us,separate_partial_us,mixed_partial_us");
+        for (int rows : {32,256,512,1024}) probe(true,true,rows,4,weights,scales,gains,random);
+    } else {
+        std::puts("prompt_rows,mt,pair,separate_us,mixed_us,with_handoff_us");
+        for (int rows : {32, 256, 512}) for (int mt : {1,4}) probe(down,false,rows,mt,weights,scales,gains,random);
+    }
 }

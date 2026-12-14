@@ -1,6 +1,16 @@
 #include "gpu_fp4l.cu"
 #include <type_traits>
 
+// Down projection on compact, expert-major rows. MT4 and MT8 lists may
+// contain many lightly used experts, even for a 1,024-token chunk.
+extern "C" __global__ __launch_bounds__(256, 2) void xf_nv4_down_tc(
+        const uint8_t* W, const uint8_t* S, const float* GS, const __half* X,
+        const int* rowmap, __half* Y, const int* tiles, const int* ntiles,
+        const int* offsets, const int* counts, int kn, int nsplit_mt) {
+    XF_PDL_ENTRY();
+    xf_nv4_tc_body<true, true>(W, S, GS, X, rowmap, Y, tiles, ntiles, offsets, counts, kn, nsplit_mt);
+}
+
 // Prefill keeps its own tile routing. Reuse the two exponentials per thread
 // without running decode's slot compaction or last-block synchronization.
 extern "C" __global__ __launch_bounds__(256) void xf_router_prefill_512(

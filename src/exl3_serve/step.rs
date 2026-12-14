@@ -98,7 +98,8 @@ impl Exl3Scheduler {
     pub(super) fn publish_kv(&self) {
         let pf = self.kv_pf;
         crate::metrics::kv_publish(self.lanes.iter().zip(self.cache.iter()).enumerate()
-            .map(|(s, (lane, cache))| kv_lane_occupancy(lane.as_ref().map(|l| l.pos), pf.filter(|p| p.0 == s).map(|p| p.1),
+            .map(|(s, (lane, cache))| kv_lane_occupancy(lane.as_ref().map(|l| l.pos), pf.filter(|p| p.0 == s)
+                                                        .or_else(|| self.paused_pf.filter(|p| p.0 == s)).map(|p| p.1),
                                                         cache.as_ref().map(|c| c.len()))));
     }
 

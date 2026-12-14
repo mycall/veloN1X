@@ -5,11 +5,19 @@ import json
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--port", type=int, default=9123)
-parser.add_argument("--prefix", action="store_true", help="require a prompt-end hit on repeat")
+parser.add_argument("--prefix", action="store_true", help="require a prompt-end hit on the follow-up")
+reference = parser.add_mutually_exclusive_group()
+reference.add_argument("--save-reference", type=Path, help="save the uncached follow-up for a prefix run")
+reference.add_argument("--reference", type=Path, help="compare the prefix hit with an uncached follow-up")
 args = parser.parse_args()
+if args.prefix and args.save_reference:
+    parser.error("--save-reference requires a server with prefix caching disabled")
+if args.reference and not args.prefix:
+    parser.error("--reference requires --prefix")
 url = f"http://127.0.0.1:{args.port}"
 
 
@@ -91,10 +99,21 @@ print(f"Cancellation and greedy replay passed, {accepted}/{drafts} speculative t
 complete(joining)
 replay, _ = complete(short)
 require(replay == expected, "Long-to-short reuse changed output")
-if args.prefix:
+if args.prefix or args.save_reference:
     follow = dict(short, messages=short["messages"] + [
         dict(role="assistant", content=replay), dict(role="user", content="Expand the tests in detail.")])
-    _, usage = complete(follow)
-    require(usage["prompt_tokens_details"]["cached_tokens"] > 0, "No prefix reuse")
+    answer, usage = complete(follow)
+    cached = usage["prompt_tokens_details"]["cached_tokens"]
+    record = {"request": follow, "answer": answer, "prompt_tokens": usage["prompt_tokens"]}
+    if args.save_reference:
+        require(cached == 0, "Reference must be uncached")
+        with args.save_reference.open("x", encoding="utf-8") as out:
+            json.dump(record, out)
+    else:
+        require(cached > 0, "No prefix reuse")
+        if args.reference:
+            require(json.loads(args.reference.read_text(encoding="utf-8")) == record,
+                    "Cached follow-up prompt or greedy output differs from uncached reference")
+            print("Cached follow-up matched the uncached reference")
     print(usage)
 print("Long-to-short replay passed")

@@ -62,6 +62,8 @@ pub(super) const XF_FNS: &[&str] = &[
     #[cfg(all(windows, target_arch = "aarch64"))]
     "xf_nv4_gu_silu_tc",
     #[cfg(all(windows, target_arch = "aarch64"))]
+    "xf_nv4_down_tc",
+    #[cfg(all(windows, target_arch = "aarch64"))]
     "xf_nv4_decode_gu_silu",
     #[cfg(all(windows, target_arch = "aarch64"))]
     "xf_nv4_decode_gu_mask",

@@ -60,7 +60,7 @@ impl Exl3Scheduler {
         let copy_ok = solo || busy_copy.is_some();
         // Between prefill chunks the joining request owns the shared DFlash2 ring.
         // An interleaved lane can still verify with the pack MTP head.
-        let use_df2_ring = solo && !self.in_prefill;
+        let use_df2_ring = solo && !self.in_prefill && !self.lanes[s].as_ref().unwrap().skip_df2;
         crate::metrics::lane_pack_round(1); // arm = serial (a lone speculative lane round)
         let k = self.mtp_k;
         let af = crate::exl3_forward::a_flags();

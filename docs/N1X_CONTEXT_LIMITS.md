@@ -206,6 +206,80 @@ With fusion enabled, both local packs answered all eight thinking-enabled questi
 
 Eligible Qwen3.8 FP4-Local expert prefill now uses fusion by default on native Windows ARM64. The launcher accepts `-DisableExpertGateFusion`, and the engine accepts `--n1x-fuse-expert-gate off`. The N1X GPU kernel skips empty 16-row groups in partial 64-row tiles. The CPU reuses complete embeddings when the same three-token history recurs within an SSD-backed prefill gather. These changes can be cherry-picked separately (`f88f31d`, `01cc646`, `45eece1`).
 
+The current gather also reuses the first eight embedding heads for repeated two-token suffixes. On 2026-12-13, a native N1X server with `--ple-ram ssd --ple-xcheck` compared the optimized gather against the independent reference row decoder. Nineteen prefill comparisons covered 36,679,680 FP16 values with zero bit mismatches. The workload included two concurrent 3,936-token inventory prompts and a 4,670-token prompt with varied item identifiers and recurring suffixes. Both inventory responses recalled their own key. The diagnostic comparison runs additional reads and is not a performance measurement.
+
+The native Windows ARM64 router also uses a specialized softmax/top-k kernel for 512 experts, ten selections and more than 16 rows. The [router probe](../tests/n1x/prefill_router.cu) compared every selected ID and weight bit with the general kernel at 17, 32, 64, 128, 256, 512 and 1,024 rows, including ties and non-finite inputs. All tested outputs matched.
+
+On this N1X, the probe captured 100 launches of each kernel into a CUDA graph, warmed both graphs, and measured twelve alternating pairs with CUDA events. The table gives median time per launch for two successive runs. The graph removes host launch pacing from the timed sequence. These isolated results do not establish an end-to-end prefill speedup.
+
+| Rows | General, two runs (µs) | Specialized, two runs (µs) |
+|---:|---:|---:|
+| 17 | 8.67 / 8.67 | 6.39 / 6.40 |
+| 32 | 8.68 / 8.68 | 6.40 / 6.40 |
+| 64 | 9.04 / 9.08 | 6.90 / 6.91 |
+| 128 | 10.21 / 10.20 | 7.93 / 7.90 |
+| 256 | 15.35 / 15.36 | 12.83 / 13.23 |
+| 512 | 25.36 / 25.92 | 21.48 / 21.80 |
+| 1,024 | 49.09 / 48.68 | 42.07 / 40.95 |
+
+An end-to-end A/B on 2026-12-13 compared two native release builds from the same source with the specialized router dispatch enabled or disabled. Each server used the eight-lane DFlash2 configuration above, with prefix caching off. Each repetition sent four distinct 3,936-token prompts and generated 128 tokens per client. All keys were recalled, and all 12 optimized response texts matched the corresponding control texts.
+
+| Repetition | General-router group wall (s) | Specialized-router group wall (s) |
+|---:|---:|---:|
+| 1 | 22.34 | 22.24 |
+| 2 | 19.41 | 19.13 |
+| 3 | 19.05 | 19.06 |
+
+The general-router repetitions ran first and the specialized-router repetitions second, in separate server processes. Median group wall time was 19.41 s versus 19.13 s, or 26.38 versus 26.76 aggregate output tokens/s including prefill. The differences are small relative to run-to-run variation and do not establish an end-to-end gain. The GPU boost setting was enabled, but clocks were not sampled throughout these runs.
+
+Build the probe from a native ARM64 Visual Studio developer shell and pass the row count as its argument.
+
+```powershell
+& "$env:CUDA_PATH/bin/nvcc.exe" -O3 -arch=sm_121a -Xcompiler /Zc:preprocessor -std=c++17 tests/n1x/prefill_router.cu -o target/prefill_router.exe
+if ($LASTEXITCODE) { throw 'Router probe compilation failed' }
+$env:PATH = "$env:CUDA_PATH/bin/arm64;$env:PATH"
+& ./target/prefill_router.exe 1024
+```
+
+**Partial tiles in the down projection.** On native ARM64 Windows, the fused N1X prefill path now skips empty 16-row groups in the expert down projection at MT4 and MT8. The gate and down projections use the same compact row lists. The live rows keep the original FP32 accumulation order and FP16 conversion. Disabling expert gate fusion also selects the original down projection.
+
+The [down projection probe](../tests/n1x/down_tiles.cu) compares every FP16 result bit with the original kernel. Two fixtures cover every expert count from 0 to 129 with MT4 and MT8. Six MT4 fixtures route ten distinct experts per token. Uniform routing draws all ten from 512 experts. Skewed routing draws the first five from 32 experts and the rest from all 512. All eight comparisons passed on 2026-12-13.
+
+| Prompt rows | Routing | Original (µs) | Partial tiles (µs) | Time saved |
+|---:|---|---:|---:|---:|
+| 512 | Uniform | 2,326.8 | 1,893.5 | 18.6% |
+| 512 | Skewed | 2,585.3 | 2,063.4 | 20.2% |
+| 1,024 | Uniform | 2,288.0 | 2,080.1 | 9.1% |
+| 1,024 | Skewed | 2,542.3 | 2,152.0 | 15.4% |
+| 2,048 | Uniform | 2,441.9 | 2,365.7 | 3.1% |
+| 2,048 | Skewed | 3,035.2 | 2,846.9 | 6.2% |
+
+These are medians of eight alternating CUDA-event pairs, ten launches per arm per pair, after warm-up. They measure the down projection alone with synthetic inputs. Run the probe from the same developer shell as the router probe.
+
+```powershell
+& "$env:CUDA_PATH/bin/nvcc.exe" -O3 -arch=sm_121a -Xcompiler /Zc:preprocessor -std=c++17 tests/n1x/down_tiles.cu -o target/down_tiles.exe
+if ($LASTEXITCODE) { throw 'Down projection probe compilation failed' }
+$env:PATH = "$env:CUDA_PATH/bin/arm64;$env:PATH"
+& ./target/down_tiles.exe
+```
+
+**Down projection in the server.** Three fresh native PTX servers ran in control, optimized, control order on 2026-12-13. The control used kernel build `cfc17ea8a593a85a`, the optimized server used `e46cd0a11b63bd5e`. Both builds included the same scheduler change and the specialized prefill router. Both used the eight-lane DFlash2 settings in the sweep below. The two later servers enabled generated token tracing.
+
+Each server ran four [ContextLimit](../scripts/bench_n1x.ps1) groups of four clients at 4,096 positions, followed by five single-client Rust code reviews. The group workload had 3,936 uncached input and 128 output tokens per client. The code review had 11,405 uncached input and 64 output tokens, using 400 numbered Rust functions calling `saturating_add`. Both used greedy decoding with thinking disabled. The table excludes the first run of each workload on each server and gives medians. Group output rate includes queue and prefill time. Group prompt rate uses time to the last first-content event. Code review rates use the server's per-request timings.
+
+| Metric | Control 1 | Partial tiles | Control 2 |
+|---|---:|---:|---:|
+| Group wall time (s) | 18.71 | 18.59 | 18.49 |
+| Group output tokens/s | 27.37 | 27.55 | 27.70 |
+| Group prompt tokens/s | 1,187 | 1,212 | 1,199 |
+| Rust prompt tokens/s | 1,219 | 1,284 | 1,215 |
+| Rust decode tokens/s | 42.13 | 42.19 | 41.70 |
+| Median SM clock, first 65 samples (MHz) | 2,021 | 2,067 | 2,034 |
+
+The Rust prompt rate was 5.3–5.6% higher than the controls. The optimized server also clocked slightly higher with boost enabled, sampled every two seconds, and only one optimized session was measured. The four-client output rate fell between the two controls. These data do not establish a general increase in generated tokens per second.
+
+All 21 benchmark replies per server matched in text, including the first runs. The two traced servers also matched all 2,368 generated benchmark token IDs, comparing each concurrent group's four traces independent of finish order. The [eight-question quality check](../scripts/test_n1x_expert_quality.ps1) matched all 125 generated IDs with thinking disabled and all 998 with thinking enabled. Both servers scored 7/8 without thinking, returning `[1, 2]` on the stack task instead of `[3, 1, 4, 1]`. Both scored 8/8 with thinking. These comparisons cover the tested prompts and decoding settings.
+
 **DotH PP2048/TG128.** The same 48-SM N1X at the 96 GiB carveout ran three requests per build, using offline cubin, one active client, 1,024-token prefill chunks and the same warm-up before each request. Each arm started a fresh server. The GPU-only arm ran first, followed by the previous fused build and then the combined default. All nine requests processed the same 2,048 uncached tokens, recalled the key and returned the same 128-token answer. Each server logged the MT4 fused launch. [Workload](../scripts/bench_n1x.ps1)
 
 | Build | Prefill tok/s in request order | Median prefill tok/s | Median decode tok/s | Median client wall time |
@@ -414,6 +488,239 @@ pwsh -NoProfile -File scripts/measure_n1x_context.ps1 -OutputDirectory target/co
 For the post-reboot comparison, keep the existing release binary and run the second command with `-OutputDirectory target/context-8gb`. The sweep records its executable digest, admission outcomes, effective server configuration, full request/response data, per-stream usage and timing, and group results. Use `-Clients 4` to repeat one width. Run `scripts/inspect_n1x_runtime.ps1 -EnginePid <pid> -OutFile <path.json>` while a model is loaded to inspect the actual DLL paths, PE machine and CPU sets. Run `scripts/test_n1x.ps1 -SkipBuild -StageRuntime` with the GPU free to test the release binary from a staging directory with a space and a Unicode character, a restricted runtime PATH and the local pack.
 
 ### Resuming the concurrent-client matrix
+
+#### Eight-lane DFlash2 sweep
+
+On 2026-12-13, the updated native Windows ARM64 release completed all twelve cells on one eight-lane server with a 65,536-position window, a 6 GiB lazy KV pool, prefix caching off, DFlash2, 1,024-row prefills and two interleaved decode steps. Each client generated 128 tokens and recalled its own key. A subsequent uncached short request completed. These are single-run measurements.
+
+| Context | Clients | Maximum time to first content (s) | Maximum content-event gap (s) | Aggregate output tokens/s |
+|---:|---:|---:|---:|---:|
+| 4,096 | 2 | 6.77 | 0.90 | 20.21 |
+| 4,096 | 4 | 14.08 | 1.69 | 25.15 |
+| 4,096 | 8 | 27.72 | 1.56 | 27.00 |
+| 16,384 | 2 | 27.33 | 0.89 | 8.23 |
+| 16,384 | 4 | 57.47 | 1.63 | 8.34 |
+| 16,384 | 8 | 116.60 | 1.65 | 8.48 |
+| 32,768 | 2 | 55.05 | 1.29 | 4.30 |
+| 32,768 | 4 | 114.19 | 1.12 | 4.33 |
+| 32,768 | 8 | 222.30 | 0.97 | 4.51 |
+| 65,536 | 2 | 105.90 | 1.25 | 2.34 |
+| 65,536 | 4 | 215.83 | 1.05 | 2.34 |
+| 65,536 | 8 | 446.95 | 1.30 | 2.26 |
+
+The first-content measurement includes queue time. The event gap excludes the initial wait and is measured between content events on the same stream. Aggregate throughput divides all output tokens by group wall time, including prefills.
+
+The matrix predates the partial down projection. A repeat of the eight-client 16K cell with that optimization and updated queue handling matched all eight earlier response texts and keys. It took 121.79 s, or 8.41 aggregate output tokens/s. The last first-content event came at 118.70 s and the longest event gap was 1.86 s. This repeat showed no throughput improvement over the earlier 8.48 tokens/s.
+
+#### Adaptive prefill comparison
+
+On the same date, a second server used the same eight-lane configuration with `--prefill-slice-ms 250`. The following single-run results compare its timing with the fixed-grid sweep above. Each response recalled its own key, and all 28 response texts matched their fixed-grid counterparts. The comparison checks text, not token IDs. A separate test passed active-client greedy replay during a cancelled joining prefill, speculative acceptance and rejection, and long-to-short replay. Adaptive chunking was confirmed in the server log.
+
+| Context | Clients | Maximum first-content time, fixed / adaptive (s) | Maximum event gap, fixed / adaptive (s) | Aggregate output tokens/s, fixed / adaptive |
+|---:|---:|---:|---:|---:|
+| 4,096 | 2 | 6.77 / 16.03 | 0.90 / 0.66 | 20.21 / 11.27 |
+| 4,096 | 4 | 14.08 / 38.41 | 1.69 / 0.69 | 25.15 / 11.75 |
+| 4,096 | 8 | 27.72 / 87.29 | 1.56 / 1.16 | 27.00 / 11.02 |
+| 16,384 | 2 | 27.33 / 47.68 | 0.89 / 0.81 | 8.23 / 4.71 |
+| 16,384 | 4 | 57.47 / 105.33 | 1.63 / 0.75 | 8.34 / 4.62 |
+| 16,384 | 8 | 116.60 / 206.91 | 1.65 / 0.75 | 8.48 / 4.81 |
+
+At this target, shorter pauses for already streaming clients came with substantially longer waits for the last client and lower group throughput. The option remains disabled by default. Other targets and longer adaptive contexts were not measured in this comparison.
+
+A third server repeated those six cells with a 500 ms target and the same configuration. All 28 responses recalled their keys and matched the fixed-grid response texts. These are single runs.
+
+| Context | Clients | Maximum first-content time (s) | Maximum event gap (s) | Aggregate output tokens/s |
+|---:|---:|---:|---:|---:|
+| 4,096 | 2 | 8.05 | 0.60 | 18.57 |
+| 4,096 | 4 | 19.84 | 0.97 | 21.72 |
+| 4,096 | 8 | 46.89 | 0.81 | 20.40 |
+| 16,384 | 2 | 30.98 | 0.59 | 7.01 |
+| 16,384 | 4 | 70.44 | 0.79 | 6.83 |
+| 16,384 | 8 | 141.71 | 0.55 | 7.02 |
+| 32,768 | 2 | 56.33 | 0.63 | 4.17 |
+| 32,768 | 4 | 115.52 | 0.54 | 4.22 |
+| 32,768 | 8 | 234.38 | 0.56 | 4.29 |
+| 65,536 | 2 | 103.37 | 0.53 | 2.38 |
+| 65,536 | 4 | 216.00 | 0.56 | 2.33 |
+| 65,536 | 8 | 593.28 | 0.75 | 1.71 |
+
+At 4K and 16K, the 500 ms target retained more group throughput than 250 ms. Across the measured cells it had shorter maximum observed event gaps than the fixed grid, while first-content waits generally increased. The target is elapsed prefill-chunk time, rather than a bound on streaming gaps.
+
+The 32K and 64K cells were collected in a later server session with the GPU boost setting enabled. A single clock sample during that session reported 1,898 MHz in P0. The earlier fixed-grid sweep did not record a matching clock sample, so clock effects cannot be separated from the scheduling comparison. All 28 long-context response texts matched the fixed-grid files and all clients recalled their keys. The 250 ms target was measured only at 4K and 16K.
+
+For the eight-client 16K runs, the individual measurements show the spread behind those aggregate results. Client labels follow request launch order. Decode rate is each client's output tokens after its first content event divided by the remaining stream duration, including pauses while other prompts prefill.
+
+| Client | First content, fixed / 500 ms (s) | Longest event gap, fixed / 500 ms (s) | Decode rate, fixed / 500 ms (tokens/s) |
+|---:|---:|---:|---:|
+| 0 | 12.81 / 12.66 | 1.56 / 0.55 | 2.59 / 6.10 |
+| 1 | 27.05 / 34.25 | 1.60 / 0.54 | 3.75 / 11.05 |
+| 2 | 42.22 / 52.64 | 1.59 / 0.55 | 3.83 / 10.56 |
+| 3 | 56.94 / 69.74 | 1.64 / 0.55 | 3.55 / 11.49 |
+| 4 | 72.35 / 87.85 | 1.65 / 0.55 | 2.82 / 11.96 |
+| 5 | 86.98 / 105.73 | 1.56 / 0.55 | 3.96 / 11.90 |
+| 6 | 101.65 / 123.58 | 0.99 / 0.55 | 6.94 / 11.44 |
+| 7 | 116.60 / 141.71 | 0.18 / 0.11 | 30.82 / 30.12 |
+
+These equal-sized simultaneous requests measure a particular queue and do not establish a general starvation bound. Admission uses the configured scheduler's aging policy. In this DFlash2 configuration, each admitted prompt's prefill runs before another waiting prompt is admitted, while interleaving gives already decoding clients steps between chunks. Packed prefill is unavailable when DFlash2 is active.
+
+#### A short request arriving during a long prefill
+
+The [mixed-arrival benchmark](../scripts/bench_n1x_arrival.py) sends a short request after the server reports at least 1,024 positions of a long prompt in use. Three runs on the same eight-lane DFlash2 configuration used a 16,425-token long prompt, 128 output tokens per request and prefix caching off. The short request's greedy text matched its standalone response in every run, and the long request recalled its key.
+
+| Run | Long prefill position observed | Short first content alone (ms) | Short first content after arrival (ms) | Long first content (ms) |
+|---:|---:|---:|---:|---:|
+| 1 | 1,024 | 341 | 11,376 | 11,862 |
+| 2 | 1,024 | 226 | 11,508 | 11,978 |
+| 3 | 1,024 | 216 | 11,540 | 11,978 |
+
+The short request waited for the current long prefill to finish before admission. These three repetitions cover one arrival point and one pair of prompts. The benchmark connects to an already running server and writes responses and timings to a new JSON file.
+
+```powershell
+python scripts/bench_n1x_arrival.py --port 9123 --output target/arrival.json
+```
+
+When multiple long requests were already waiting, requests arriving during one admission were formerly left in the receiver until the existing admission batch finished. With lane reservation off, the single-box scheduler now drains those arrivals after each admission so its configured policy can include them in the next choice. In a three-long-request probe with a short request arriving during the second prefill, the earlier executable produced first content at 40.50 s for the third long request and 40.81 s for the short request, measured from the first launch. The updated executable produced first content at 26.85 s for the short request and 44.07 s for the third long request. A repeat of the updated run passed as well. Every long request recalled its key. With `--scheduler fifo`, a separate run preserved order, with the third long request at 45.02 s and the short request at 45.28 s. This is a single workload, and the short request still waits for the prefill already running.
+
+The regression probe requires a dedicated server with the default Kelly-Stall policy, at least four lanes, a context window of at least 16,500 positions, and prefix caching off.
+
+```powershell
+python scripts/test_n1x_queue.py --port 9123
+```
+
+#### Optional admission between chunks
+
+With `--prefill-short-max 128`, the single-GPU scheduler has a budget of 128 additional prompt tokens at each non-final chunk boundary. At configured widths below 2,048 it can admit one queued text request. At widths of 2,048 or more it can admit up to two requests sharing that budget. The scheduler checks the Kelly-Stall ranking before each admission, so an older request that wins the queue decision keeps its place. Each prompt must fit one chunk and have a free lane. The total admitted prompt length must be shorter than the remaining prefill. The setting accepts 0–512 and defaults to 0.
+
+The option requires interleaving, at least two lanes, text prompts, prefix caching off, lane reservation off and packed prefill off. FIFO and tensor-parallel serving keep their normal admission order. The long request keeps its KV pages, recurrent state and DFlash2 ring. The scheduler saves and restores the long request's head-fill carry and runs the short request with the pack MTP head when speculation is available. The short request cannot admit more work recursively.
+
+For a dedicated eight-lane server with `--prefill-interleave 2 --prefill-short-max 128 --dump-tokens`, the following test checks first-content order, cancellation, replay and exact token IDs. Pass the server log containing the generated IDs. Use a new output file each time.
+
+```powershell
+python scripts/bench_n1x_arrival.py --port 9123 --expect early --cancel-long --burst 7 --token-log target/server.log --output target/arrival-early.json
+```
+
+On 2026-12-13, the 34-token Rust prompt arrived after the server reported 1,024 rows of the 16,425-token inventory prompt. Each request generated 128 tokens. With early admission, the three short waits were 891, 905 and 904 ms. The short client still shared GPU time with the long prompt after it began streaming.
+
+In a separate burst, all seven distinct short requests produced text before the long prompt's first content at 15.35 s. In order of first response, their waits were 0.86, 1.90, 2.95, 4.15, 5.35, 6.35 and 7.41 s. A cancellation test disconnected the long client after the short client had started receiving text. The short client completed and the long prompt was replayed. All 16 generated sequences in the paired runs, cancellation test and burst matched their standalone token IDs. The eight thinking-enabled quality checks also passed and matched the previous release's 998 generated IDs.
+
+After a power-source change, two fresh servers ran the same release (source build `73395d3b1ac32d50`), first with the default and then with `--prefill-short-max 128`. Both used eight lanes, DFlash2, a 6 GiB lazy KV pool, prefix caching off, 1,024-token chunks and two interleaved steps. The table gives medians of three paired-request runs per server. The short client starts after 1,024 positions of the long prompt are in use. Each client's times start at its own submission. The pair's rate divides 256 output tokens by the elapsed time from the first submission until both streams finish.
+
+| Metric | Default | Early admission |
+|---|---:|---:|
+| Short first content | 10.36 s | 0.85 s |
+| Short completion | 13.03 s | 11.89 s |
+| Long first content | 10.85 s | 12.52 s |
+| Both complete | 13.98 s | 15.94 s |
+| Aggregate output tokens/s | 18.32 | 16.06 |
+| Median SM clock at ≥90% GPU use | 2,327 MHz | 2,346 MHz |
+
+GPU sampling ran every two seconds, with 24 samples at ≥90% utilization per server. All six paired response traces matched across settings, including all 768 generated token IDs. A separate FIFO check with the option requested preserved order for both a pair and a backlog of three long requests. Early admission reduced short first-content latency by 92% on this pair, with 12% lower aggregate output throughput. Keep the default for throughput-oriented workloads. To reproduce the pair alone, run the command above without `--cancel-long --burst 7`, using `--expect queued` for the default server and `--expect early` for the second server.
+
+#### Wider prefill chunks with early admission
+
+The Coding and Concurrent profiles accept overrides for `--prefill-chunk` and `--prefill-interleave` in `-EngineArgs`. Their defaults remain 1,024 rows and two decode steps. Two local reports motivated testing larger chunks on N1X. They used different workloads, so the rates below come from this engine alone.
+
+- `Infernix-rtx-spark-n1x/bench/n1x/20261123-worker-tuning.md` at `018283f23`
+- `n1x-ai/wiki/Historical-profile-comparison.md` at `0dd3ba7`
+
+When early admission is enabled and a fresh text prompt starts with no active decodes, the scheduler splits the first full chunk if the planned grid has at least three chunks and the chunk size is at least 2,048. At 2,048 rows this produces two 1,024-row batches before returning to 2,048. It costs one extra pass and preserves all later boundaries. Requests that arrive later can wait for a full wide batch. Active decodes, prefix checkpoints and tensor-parallel runs retain their existing schedules.
+
+On 2026-12-13 the 96 GB N1X ran the same uncached 16,425-token inventory and 34-token Rust prompts with 128 generated tokens each. Both clients used greedy decoding. The table shows medians of three pairs per configuration with early admission enabled. The fixed 2,048-row comparison used the earlier scheduler, so the short request arrived one batch later in the prompt.
+
+| Schedule | Observed arrival (rows) | Short first content (s) | Long first content (s) | Pair wall time (s) | Aggregate output tok/s |
+|---|---:|---:|---:|---:|---:|
+| Fixed 1,024 | 1,024 | 0.844 | 12.60 | 16.01 | 15.99 |
+| Fixed 2,048 | 2,048 | 1.281 | 10.56 | 13.20 | 19.39 |
+| Two opening batches of 1,024, then 2,048 | 1,024 | 0.819 | 10.73 | 13.27 | 19.30 |
+
+The revised schedule improved this pair's throughput by 21% over fixed 1,024. In a separate burst the seventh short client waited 10.12 s versus 7.28 s at fixed 1,024. Use the smaller chunks when prompt arrivals are frequent. All seven requests produced text before the long prompt. The revised release also passed cancellation, replay, queue ordering and all eight thinking-mode quality cases with 998 matching generated tokens.
+
+For arrivals after 8,192 rows the median short wait rose from 0.834 to 1.684 s and throughput rose from 16.39 to 16.99 tok/s. All 1,536 paired token IDs across both arrival points matched between releases. The engine logged thermal pacing during sustained tests. Treat small differences as provisional.
+
+The 4K ContextLimit tests used 3,936 prompt tokens and 128 output tokens per client. They ran in four, eight, then four client groups. These prompts fit in two 2,048-row batches, so this comparison measures chunk width alone. All 16 full replies matched across releases and each client recalled its own key. Longer pauses between content events are the main cost for interactive clients.
+
+| Clients | Fixed 1,024 tok/s | Wider schedule tok/s | Longest gap at 1,024 (s) | Longest gap at 2,048 (s) |
+|---|---:|---:|---:|---:|
+| 4 (first) | 25.27 | 27.50 | 1.45 | 2.72 |
+| 8 | 27.68 | 31.08 | 1.53 | 3.62 |
+| 4 (repeat) | 28.30 | 31.30 | 1.32 | 2.60 |
+
+The fixed 1,024 control used source build `73395d3b1ac32d50` and the revised schedule used `59598a3c30c62a96`. Both used kernel build `e46cd0a11b63bd5e`. To reproduce the eight-lane comparison, run the following on a dedicated server, first with `$rows = 1024`, then with `$rows = 2048`. Restart between configurations.
+
+```powershell
+$rows = 1024
+$extra = @('--max-seq-len','65536','--kv-pool-gb','6','--prefill-chunk',"$rows",'--prefill-short-max','128')
+./scripts/run_qwen38fn.ps1 -Model DotH -DFlash2 -Profile Coding -Port 9123 -DumpTokens -EngineArgs $extra *> "target/serve-$rows.log"
+```
+
+In another terminal, run each command against its corresponding server. To test later arrivals, add `--arrival-after 8192` and choose a new output path. The benchmark records the observed row count and divides both clients' generated tokens by wall time from the long request's start through the last completion.
+
+```powershell
+python scripts/bench_n1x_arrival.py --port 9123 --expect early --token-log target/serve-1024.log --output target/pair-1024.json
+python scripts/bench_n1x_arrival.py --port 9123 --expect early --token-log target/serve-2048.log --reference target/pair-1024.json --output target/pair-2048.json
+```
+
+#### Streaming between consecutive wide prefills
+
+With early admission enabled, a text prompt longer than the configured chunk size can leave active clients waiting through its last batch and the first batch of the next prompt. Starting with source build `b8d3aed0a03d4af3`, the scheduler runs one normal decode step between these admissions when the configured chunk size is at least 2,048. A queued request within the short prompt limit can still join immediately if the scheduling policy selects it. The existing interleave hooks within each prefill are unchanged.
+
+The comparison uses the eight-lane settings above with `--prefill-chunk 2048 --prefill-interleave 2 --prefill-short-max 128` on both releases. Each server ran the 4K ContextLimit workload with four, eight, four and eight clients in sequence. The longest gap is the largest interval between successive content events on any one stream, excluding its initial wait. Aggregate output throughput includes all initial waits.
+
+On 2026-12-13 the previous build (`59598a3c30c62a96`) and the revised build used the same kernel image (`e46cd0a11b63bd5e`). Neither server reported thermal pacing. These fresh runs use a different warmup sequence from the earlier chunk width comparison.
+
+| Clients | Previous tok/s | Revised tok/s | Previous longest gap (s) | Revised longest gap (s) |
+|---|---:|---:|---:|---:|
+| 4 | 27.08 | 26.59 | 2.57 | 1.48 |
+| 8 | 33.73 | 32.88 | 2.47 | 1.39 |
+| 4 (repeat) | 30.93 | 31.64 | 2.83 | 1.39 |
+| 8 (repeat) | 34.51 | 34.61 | 2.66 | 1.36 |
+
+Across the four runs, the longest gap fell 48% and the number of gaps above two seconds fell from 48 to zero. Dividing 3,072 output tokens by total group wall time gave 32.17 tok/s before and 31.94 tok/s after the change. All 24 replies matched by lane and each group's generated token sequences matched the reference. Queue ordering, cancellation, replay and all eight thinking-mode quality cases also passed. These runs cover concurrent long prompts. A burst of short arrivals during one long prefill still depends on the chunk width.
+
+To compare individual replies, run the first command on the reference server and the second on the candidate with the same settings. Use fresh directories. The benchmark checks each lane's prompt and full output text and writes `aggregate_e2e_tps`, `max_event_gap_ms` and any mismatched lane numbers to `group.json`.
+
+```powershell
+./scripts/bench_n1x.ps1 -Port 9123 -Suite ContextLimit -Clients 8 -ContextTokens 4096 -OutputDirectory target/stream-base
+./scripts/bench_n1x.ps1 -Port 9123 -Suite ContextLimit -Clients 8 -ContextTokens 4096 -OutputDirectory target/stream-new -ReferenceDirectory target/stream-base
+```
+
+#### Two short admissions per wide chunk
+
+On 2026-12-13, seven 33-token prompts arrived after the first 1,024 rows of the 16,425-token inventory prompt. The server used the eight-lane settings above and a 128-token admission budget. The earlier scheduler (`b8d3aed0a03d4af3`) admitted one short request per boundary. The revised scheduler saved the suspended prompt's carry once, admitted up to two short requests and restored the carry before resuming. Each short client generated 64 tokens and the inventory client generated 128.
+
+| Median over three bursts | One admission | Up to two |
+|---|---:|---:|
+| First short client to receive content | 0.82 s | 0.82 s |
+| Fourth short client to receive content | 5.37 s | 2.64 s |
+| Last short client to receive content | 10.03 s | 5.86 s |
+| Inventory client first content | 12.35 s | 11.97 s |
+| Longest gap between content events | 1.52 s | 1.66 s |
+| Group wall time | 17.67 s | 16.24 s |
+| Aggregate output tokens/s | 32.60 | 35.47 |
+
+All 576 generated token IDs per burst matched the control on each repetition. Both runs passed cancellation and replay. Neither server reported thermal pacing. The benefit depends on two waiting prompts fitting the shared token budget and having two free lanes. A single short client still uses one admission.
+
+Run the following on each dedicated server with token logging enabled. Change the log and output paths for the second run and add `--reference target/burst-base.json` to compare token IDs.
+
+```powershell
+python scripts/bench_n1x_arrival.py --port 9123 --expect early --repetitions 1 --cancel-long --burst 7 --burst-repetitions 3 --token-log target/serve-base.log --output target/burst-base.json
+```
+
+#### Cancellation and prefix replay
+
+The [reuse test](../scripts/test_n1x_reuse.py) disconnects a joining client during its long prefill and checks that the active client still generates its standalone greedy answer. It requires the cancellation counter to advance, at least one interleaved step, both accepted and rejected draft tokens, and an unchanged short reply after a completed long request.
+
+Run the first command on a dedicated server with prefix caching off. Restart with the same model and settings and `--prefix-cache on` for the second command. The reference path must be new. The second run requires a prefix hit and compares the full follow-up request, prompt length and greedy response text with the uncached reference.
+
+```powershell
+python scripts/test_n1x_reuse.py --port 9123 --save-reference target/reuse-reference.json
+# Restart with prefix caching enabled.
+python scripts/test_n1x_reuse.py --port 9123 --prefix --reference target/reuse-reference.json
+```
+
+Both runs passed on the partial-tile release with eight lanes, lazy KV and DFlash2. With prefix caching off, 176 of 520 speculative tokens were accepted during the cancellation test. With it on, 177 of 513 were accepted. The follow-up reused 37 of 186 prompt tokens and produced the same 128-token response text as the uncached reference.
+
+#### Running the matrix
 
 For an already running server, `scripts/bench_n1x_matrix.ps1` measures 2, 4 and 8 concurrent clients at 4K, 16K, 32K and 64K positions. Use one output directory per server configuration. Rerunning the command reuses completed cells and keeps partial stream records in their original directories. Add `-SummaryOnly` to rebuild the summary from completed cells offline.
 

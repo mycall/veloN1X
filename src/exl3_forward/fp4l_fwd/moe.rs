@@ -260,6 +260,10 @@ pub(crate) fn moe_experts_prefill(l: &Launcher, psc: &mut PrefillScratch, fx: &F
     for &(gmt, tp, np, cap) in groups {
         let (f, _) = nv4_tiles_fn(gmt);
         let f = nv4_tc_fn(gmt).unwrap_or(f);
+        // The N1X fused gate and down projections share the same compact lists.
+        // Keep the general path for integer unpacking and other geometries.
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        let f = if fused && matches!(gmt, 4 | 8) { "xf_nv4_down_tc" } else { f };
         xflaunch!(l, f, ((h / 128) as u32, cap, 1), (256, 1, 1), 0,
                   (&fx.dn_w, &fx.dn_s, &fx.gs, &psc.din, 0u64, &mut psc.yd, tp, np,
                    &psc.offs_row, &psc.cnt, kn(mi, h), (h | (gmt << 16)) as i32))?;

@@ -21,6 +21,14 @@
 //! - `wp24_gate.rs` / `spec_program.rs`: the served-level WP24 gate and the offline spec program.
 //! - `<name>_tests.rs` and `review_p0_pins.rs`: the former inline unit-test modules (one file per module, declared at the end of this file).
 
+// Borrowed only by the outer single-GPU admission. A nested admission never
+// receives the queue, so the call depth is bounded independently of load.
+struct PrefillQueue<'a> {
+    rx: &'a mut UnboundedReceiver<BatchRequest>,
+    waiting: &'a mut std::collections::VecDeque<BatchRequest>,
+    limit: usize,
+}
+
 mod admission;
 mod builder;
 mod copy;
@@ -146,6 +154,8 @@ fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 struct Lane {
+    // A short admission between chunks leaves the shared draft ring to its parent.
+    skip_df2: bool,
     pos: usize,          // next trunk position to write
     last_tok: u32,       // last committed token
     generated: usize,
@@ -527,6 +537,9 @@ struct Exl3Scheduler {
     // Public issue #24: the prefill in flight as /metrics sees it — (slot, positions written so
     // far). Set per completed chunk, cleared when the admit ends (the lane then carries `pos`).
     kv_pf: Option<(usize, usize)>,
+    // While a short request borrows the prefill scratch, the suspended lane
+    // still owns its KV pages and has to remain visible to the scheduler.
+    paused_pf: Option<(usize, usize)>,
     // TURNRESUME (--turn-resume / --next-turn-prefill): the kept next-turn state per lane + the pending hints
     // (None = off, or asked for and fell back at boot).
     turn: Option<Box<TurnArm>>,

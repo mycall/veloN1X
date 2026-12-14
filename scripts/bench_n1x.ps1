@@ -8,9 +8,17 @@ param(
     [ValidateRange(0,3)] [int]$FirstBook = 0,
     [ValidateRange(1,20)] [int]$Repetitions = 5,
     [ValidateSet('AC','Battery')] [string]$ExpectedPower,
-    [Parameter(Mandatory)] [string]$OutputDirectory
+    [Parameter(Mandatory)] [string]$OutputDirectory,
+    [string]$ReferenceDirectory
 )
 $ErrorActionPreference = 'Stop'
+if ($ReferenceDirectory) {
+    if ($Suite -ne 'ContextLimit') { throw 'ReferenceDirectory requires -Suite ContextLimit' }
+    $reference = Get-Content -LiteralPath (Join-Path $ReferenceDirectory 'group.json') -Raw | ConvertFrom-Json
+    if ($reference.clients -ne $Clients -or $reference.context -ne $ContextTokens -or !$reference.all_keys_recalled) {
+        throw 'Use a successful reference run with the same context and client count'
+    }
+}
 $out = (New-Item -ItemType Directory -Force $OutputDirectory).FullName
 $url = "http://127.0.0.1:$Port"
 $model = (Invoke-RestMethod "$url/v1/models").data[0].id
@@ -193,6 +201,8 @@ if ($Suite -eq 'ContextLimit') {
     [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]$jobs)
     $wallMs=$clock.Elapsed.TotalMilliseconds
     $firsts=@(); $allRecall=$true
+    $maxGap = 0.0
+    $mismatches = @()
     for ($j=0; $j -lt $Clients; $j++) {
         $label="limit_$j"
         $r=Finish-Cell $jobs[$j] $label 1 $bodies[$j]
@@ -200,11 +210,28 @@ if ($Suite -eq 'ContextLimit') {
         if ($r.prompt -ne $inputTokens -or $r.cached -ne 0 -or $r.tokens -ne 128) {
             throw "Unexpected usage in lane $j (prompt $($r.prompt), cached $($r.cached), generated $($r.tokens))"
         }
-        $answer=(Get-Content -Raw (Join-Path $out "$label-1.json")|ConvertFrom-Json).content
-        $allRecall=$allRecall -and $answer.Contains($keys[$j])
+        for ($i=1; $i -lt $r.event_ms.Count; $i++) {
+            $maxGap = [math]::Max($maxGap, ($r.event_ms[$i] - $r.event_ms[$i-1]))
+        }
+        $actual=Get-Content -Raw -LiteralPath (Join-Path $out "$label-1.json") | ConvertFrom-Json
+        $allRecall=$allRecall -and $actual.content.Contains($keys[$j])
+        if ($ReferenceDirectory) {
+            $expected=Get-Content -Raw -LiteralPath (Join-Path $ReferenceDirectory "$label-1.json") | ConvertFrom-Json
+            if (!$actual.body.messages[0].content.Equals($expected.body.messages[0].content) -or
+                !$actual.content.Equals($expected.content)) {
+                $mismatches += $j
+            }
+        }
     }
-    Save 'group.json' @{clients=$Clients;context=$ContextTokens;prompt_per_client=$inputTokens;wall_ms=$wallMs;aggregate_prompt_tps=1000*$Clients*$inputTokens/($firsts|Measure-Object -Maximum).Maximum;launch_ms=$launch;all_keys_recalled=$allRecall}
+    $rate = 1000 * $Clients * 128 / $wallMs
+    $group = @{clients=$Clients;context=$ContextTokens;prompt_per_client=$inputTokens;wall_ms=$wallMs
+        aggregate_prompt_tps=1000*$Clients*$inputTokens/($firsts|Measure-Object -Maximum).Maximum
+        aggregate_e2e_tps=$rate;max_event_gap_ms=$maxGap;launch_ms=$launch;all_keys_recalled=$allRecall}
+    if ($ReferenceDirectory) { $group.reference_mismatches=$mismatches }
+    Save 'group.json' $group
+    Write-Host ('{0} clients, {1:N2} output tok/s, longest stream gap {2:N0} ms' -f $Clients,$rate,$maxGap)
     if (!$allRecall) { throw 'At least one completed request failed its lane-specific recall check' }
+    if ($mismatches.Count) { throw "Prompt or output differed from reference for lanes $($mismatches -join ', ')" }
 }
 if ($Suite -eq 'Context') {
     $filler='The archive contains historical inventory notes on weather and materials. '

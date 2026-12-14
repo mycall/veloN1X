@@ -281,6 +281,15 @@ impl Exl3Scheduler {
         // they used to be refused as "server busy", which reached a non-streaming client as an
         // empty HTTP 200. A client that hangs up while queued is dropped before admission.
         let mut waiting: std::collections::VecDeque<BatchRequest> = std::collections::VecDeque::new();
+        let short_max = if self.tp.is_none() && self.interleave > 0 && !self.prefix_on
+            && self.reserve.is_none() && !packpf_on() && self.lanes.len() > 1
+            && crate::kelly_sched::sched_policy() == crate::kelly_sched::SchedPolicy::KellyStall {
+            crate::opts::var(crate::opt!("prefill-short-max")).ok()
+                .and_then(|s| s.parse::<usize>().ok()).unwrap_or(0).min(512)
+        } else { 0 };
+        if short_max > 0 {
+            crate::rprintln!("[exl3-serve] between-chunk admission enabled for text prompts up to {short_max} tokens");
+        }
         let mut rots_printed = 0usize;
         let mut mixed_printed = 0u64;
         loop {
@@ -330,6 +339,7 @@ impl Exl3Scheduler {
                 }
                 waiting.push_back(req);
             }
+            let mut wide_prefill_done = false;
             while self.fatal.is_none() && self.lanes.iter().any(|l| l.is_none()) {
                 if self.reserve.is_some() {
                     // LANERES1: plan-driven admission — snapshot-first, reservations, bounded
@@ -402,13 +412,35 @@ impl Exl3Scheduler {
                     std::time::Instant::now(),
                     |i| (waiting[i].prompt.len(), waiting[i].received_at),
                 );
+                // The last chunk of a prompt has no interleave hook. Give live
+                // streams one normal decode step before starting another long
+                // prefill, or they wait for two wide chunks back to back.
+                // Leave the next request queued for the normal policy to pick
+                // again after the step. Short arrivals can still join now.
+                if wide_prefill_done && pick.is_some_and(|i| waiting[i].prompt.len() > short_max) {
+                    break;
+                }
                 let Some(req) = pick.and_then(|idx| waiting.remove(idx)) else { break };
                 if req.tx.is_closed() {
                     continue;
                 }
-                self.admit(req);
+                let early = short_max > 0 && req.image_spans.is_empty();
+                wide_prefill_done |= early && self.chunk >= 2048 && req.prompt.len() > self.chunk;
+                let queue = early.then_some(PrefillQueue {
+                    rx: &mut rx, waiting: &mut waiting, limit: short_max,
+                });
+                self.admit_with_queue(req, queue);
                 // KVPOOL: the shared pool was full; run a decode round first, then admit it again
                 if let Some(r) = self.vmm_wait.take() { waiting.push_front(r); break; }
+                // Admission can spend a long time in prefill. Include arrivals from that
+                // interval in the next policy decision instead of draining the old queue
+                // before looking at the receiver again.
+                while let Ok(req) = rx.try_recv() {
+                    if self.lanes.iter().filter(|l| l.is_some()).count() + waiting.len() >= self.lanes.len() {
+                        crate::metrics::over_cap_queued();
+                    }
+                    waiting.push_back(req);
+                }
             }
             if !waiting.is_empty() {
                 waiting.retain(|r| !r.tx.is_closed());

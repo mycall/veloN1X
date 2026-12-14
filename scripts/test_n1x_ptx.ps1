@@ -22,6 +22,7 @@ $int32 = '.param .u32 ARG'
 # The native FP4L additions have no entry in the upstream PTX. Check their ABI
 # with the same strict comparison as the shared entries, including pointer width.
 $nativeEntries = @{
+    xf_router_prefill_512 = (@($ptr) * 3) -join ', '
     xf_router_topk_route = (@($ptr) * 8 + @($int32)) -join ', '
     xf_sg_scalar     = (@($ptr) * 3 + @($int32) * 2) -join ', '
     xf_sg_combine    = (@($ptr) * 7 + @($int32) * 3) -join ', '
@@ -31,6 +32,7 @@ $nativeEntries = @{
     xf_mx8_fixup48   = (@('.param .align 8 .b8 ARG[80]', $ptr) + @($int32) * 3) -join ', '
     xf_nv4_gu_silu   = (@($ptr) * 10 + @($int32) * 2) -join ', '
     xf_nv4_gu_silu_tc = (@($ptr) * 10 + @($int32) * 2) -join ', '
+    xf_nv4_down_tc = (@($ptr) * 10 + @($int32) * 2) -join ', '
     xf_nv4_decode_gu_silu = (@($ptr) * 7 + @($int32) * 3) -join ', '
     xf_nv4_decode_gu_mask = (@($ptr) * 7 + @($int32) * 3 + @($ptr) * 2) -join ', '
     xf_nv4_down_mask = (@($ptr) * 8 + @($int32) * 3) -join ', '

@@ -153,7 +153,9 @@ counted in velogb10_prefill_pack_skipped_total", if why == "model" { format!(": 
     }
 
     /// PACKPF: the lanes a packed prefill holds (in flight): no other admit may pick them.
-    pub(super) fn pf_busy(&self, slot: usize) -> bool { self.pf_jobs.iter().any(|j| j.slot == slot) }
+    pub(super) fn pf_busy(&self, slot: usize) -> bool {
+        self.paused_pf.is_some_and(|p| p.0 == slot) || self.pf_jobs.iter().any(|j| j.slot == slot)
+    }
 
     fn pack_run(&mut self, waiting: &std::collections::VecDeque<BatchRequest>) -> Result<()> {
         let t0 = std::time::Instant::now();

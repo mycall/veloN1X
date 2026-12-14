@@ -809,7 +809,9 @@ XF_TILES_ENTRY(xf_nv4_tiles_m4_i, false, 4)
 //   Same 12 parameters as xf_nv4_tiles_m*; N % 128 == 0, K % 128 == 0; mt_list must be 4 or 8 (the host
 //   keeps classes 1 and 2 on xf_nv4_tiles_m1 / m2).
 // ------------------------------------------------------------------------------------------------
-template <bool CVT>
+template <int N> struct XfRowGroups { static constexpr int value = N; };
+
+template <bool CVT, bool Partial = false>
 __device__ __forceinline__ void xf_nv4_tc_body(
         const uint8_t* __restrict__ W, const uint8_t* __restrict__ S, const float* __restrict__ GS,
         const __half* __restrict__ X, const int* __restrict__ rowmap, __half* __restrict__ Y,
@@ -836,80 +838,89 @@ __device__ __forceinline__ void xf_nv4_tc_body(
         if (r0 >= ce) return;
         const int rows = min(64, ce - r0);
         const int base = offs_row[e] + r0;
-        auto load = [&](int st, int b) {
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int c = tid + 256 * j, row = c >> 4, ch = c & 15;
-                const int rr = base + min(row, rows - 1);
-                const int src = rowmap ? rowmap[rr] : rr;
-                xf_cp16(&smA[st][row * 256 + ((ch ^ (row & 7)) << 4)], X + (size_t)src * K + b * 128 + ch * 8);
-            }
-            #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                const int c = tid + 256 * j, tl = c >> 6, o = (c & 63) << 4;
-                xf_cp16(&smB[st][tl * 1024 + o], We + ((size_t)(n0c + tl) * KB + b) * 1024 + o);
-            }
-        };
-        float acc[4][2][4];
-        #pragma unroll
-        for (int mt = 0; mt < 4; ++mt)
-            #pragma unroll
-            for (int h = 0; h < 2; ++h)
+        // Each group owns 16 independent rows. Short expert lists can omit
+        // whole groups without changing any live row's K reduction order.
+        auto project = [&](auto group_count) {
+            constexpr int groups = decltype(group_count)::value;
+            auto load = [&](int st, int b) {
                 #pragma unroll
-                for (int r = 0; r < 4; ++r) acc[mt][h][r] = 0.f;
-        load(0, 0);
-        xf_cp_commit();
-        uint32_t sc = __ldg(reinterpret_cast<const uint32_t*>(stp));
-        for (int b = 0; b < KB; ++b) {
-            const int st = b & 1;
-            if (b + 1 < KB) load(st ^ 1, b + 1);
+                for (int j = 0; j < groups; ++j) {
+                    const int c = tid + 256 * j, row = c >> 4, ch = c & 15;
+                    const int rr = base + min(row, rows - 1);
+                    const int src = rowmap ? rowmap[rr] : rr;
+                    xf_cp16(&smA[st][row * 256 + ((ch ^ (row & 7)) << 4)], X + (size_t)src * K + b * 128 + ch * 8);
+                }
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int c = tid + 256 * j, tl = c >> 6, o = (c & 63) << 4;
+                    xf_cp16(&smB[st][tl * 1024 + o], We + ((size_t)(n0c + tl) * KB + b) * 1024 + o);
+                }
+            };
+            float acc[groups][2][4];
+            #pragma unroll
+            for (int mt = 0; mt < groups; ++mt)
+                #pragma unroll
+                for (int h = 0; h < 2; ++h)
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r) acc[mt][h][r] = 0.f;
+            load(0, 0);
             xf_cp_commit();
-            const uint32_t nsc = (b + 1 < KB) ? __ldg(reinterpret_cast<const uint32_t*>(stp + (size_t)(b + 1) * 128)) : sc;
-            xf_cp_wait<1>();
-            __syncthreads();
-            const uint4 w0 = *reinterpret_cast<const uint4*>(&smB[st][warp * 1024 + lane * 16]);
-            const uint4 w1 = *reinterpret_cast<const uint4*>(&smB[st][warp * 1024 + 512 + lane * 16]);
+            uint32_t sc = __ldg(reinterpret_cast<const uint32_t*>(stp));
+            for (int b = 0; b < KB; ++b) {
+                const int st = b & 1;
+                if (b + 1 < KB) load(st ^ 1, b + 1);
+                xf_cp_commit();
+                const uint32_t nsc = (b + 1 < KB) ? __ldg(reinterpret_cast<const uint32_t*>(stp + (size_t)(b + 1) * 128)) : sc;
+                xf_cp_wait<1>();
+                __syncthreads();
+                const uint4 w0 = *reinterpret_cast<const uint4*>(&smB[st][warp * 1024 + lane * 16]);
+                const uint4 w1 = *reinterpret_cast<const uint4*>(&smB[st][warp * 1024 + 512 + lane * 16]);
+                #pragma unroll
+                for (int s2 = 0; s2 < 2; ++s2) {
+                    uint32_t b0[8], b1[8];
+                    xf_e2m1x8<CVT>(s2 ? w0.z : w0.x, &b0[0]); xf_e2m1x8<CVT>(s2 ? w0.w : w0.y, &b0[4]);
+                    xf_e2m1x8<CVT>(s2 ? w1.z : w1.x, &b1[0]); xf_e2m1x8<CVT>(s2 ? w1.w : w1.y, &b1[4]);
+                    const uint32_t f0 = xf_e4m3_bcast((sc >> (8 * s2)) & 0xFF), f1 = xf_e4m3_bcast((sc >> (16 + 8 * s2)) & 0xFF);
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) { b0[j] = xf_hmul2(b0[j], f0); b1[j] = xf_hmul2(b1[j], f1); }
+                    const int c0 = s2 * 8 + 2 * tig;
+                    #pragma unroll
+                    for (int mt = 0; mt < groups; ++mt) {
+                        const int ra = mt * 16 + gid, rb = ra + 8;
+                        const uint4 xa0 = *reinterpret_cast<const uint4*>(&smA[st][ra * 256 + ((c0 ^ (ra & 7)) << 4)]);
+                        const uint4 xa1 = *reinterpret_cast<const uint4*>(&smA[st][ra * 256 + (((c0 + 1) ^ (ra & 7)) << 4)]);
+                        const uint4 xb0 = *reinterpret_cast<const uint4*>(&smA[st][rb * 256 + ((c0 ^ (rb & 7)) << 4)]);
+                        const uint4 xb1 = *reinterpret_cast<const uint4*>(&smA[st][rb * 256 + (((c0 + 1) ^ (rb & 7)) << 4)]);
+                        xf_mma(acc[mt][0], xa0.x, xb0.x, xa0.y, xb0.y, b0[0], b0[1]);
+                        xf_mma(acc[mt][0], xa0.z, xb0.z, xa0.w, xb0.w, b0[2], b0[3]);
+                        xf_mma(acc[mt][0], xa1.x, xb1.x, xa1.y, xb1.y, b0[4], b0[5]);
+                        xf_mma(acc[mt][0], xa1.z, xb1.z, xa1.w, xb1.w, b0[6], b0[7]);
+                        xf_mma(acc[mt][1], xa0.x, xb0.x, xa0.y, xb0.y, b1[0], b1[1]);
+                        xf_mma(acc[mt][1], xa0.z, xb0.z, xa0.w, xb0.w, b1[2], b1[3]);
+                        xf_mma(acc[mt][1], xa1.x, xb1.x, xa1.y, xb1.y, b1[4], b1[5]);
+                        xf_mma(acc[mt][1], xa1.z, xb1.z, xa1.w, xb1.w, b1[6], b1[7]);
+                    }
+                }
+                sc = nsc;
+                __syncthreads();
+            }
             #pragma unroll
-            for (int s2 = 0; s2 < 2; ++s2) {
-                uint32_t b0[8], b1[8];
-                xf_e2m1x8<CVT>(s2 ? w0.z : w0.x, &b0[0]); xf_e2m1x8<CVT>(s2 ? w0.w : w0.y, &b0[4]);
-                xf_e2m1x8<CVT>(s2 ? w1.z : w1.x, &b1[0]); xf_e2m1x8<CVT>(s2 ? w1.w : w1.y, &b1[4]);
-                const uint32_t f0 = xf_e4m3_bcast((sc >> (8 * s2)) & 0xFF), f1 = xf_e4m3_bcast((sc >> (16 + 8 * s2)) & 0xFF);
+            for (int mt = 0; mt < groups; ++mt) {
+                const int t0 = 16 * mt + gid, t1 = t0 + 8;
                 #pragma unroll
-                for (int j = 0; j < 8; ++j) { b0[j] = xf_hmul2(b0[j], f0); b1[j] = xf_hmul2(b1[j], f1); }
-                const int c0 = s2 * 8 + 2 * tig;
-                #pragma unroll
-                for (int mt = 0; mt < 4; ++mt) {
-                    const int ra = mt * 16 + gid, rb = ra + 8;
-                    const uint4 xa0 = *reinterpret_cast<const uint4*>(&smA[st][ra * 256 + ((c0 ^ (ra & 7)) << 4)]);
-                    const uint4 xa1 = *reinterpret_cast<const uint4*>(&smA[st][ra * 256 + (((c0 + 1) ^ (ra & 7)) << 4)]);
-                    const uint4 xb0 = *reinterpret_cast<const uint4*>(&smA[st][rb * 256 + ((c0 ^ (rb & 7)) << 4)]);
-                    const uint4 xb1 = *reinterpret_cast<const uint4*>(&smA[st][rb * 256 + (((c0 + 1) ^ (rb & 7)) << 4)]);
-                    xf_mma(acc[mt][0], xa0.x, xb0.x, xa0.y, xb0.y, b0[0], b0[1]);
-                    xf_mma(acc[mt][0], xa0.z, xb0.z, xa0.w, xb0.w, b0[2], b0[3]);
-                    xf_mma(acc[mt][0], xa1.x, xb1.x, xa1.y, xb1.y, b0[4], b0[5]);
-                    xf_mma(acc[mt][0], xa1.z, xb1.z, xa1.w, xb1.w, b0[6], b0[7]);
-                    xf_mma(acc[mt][1], xa0.x, xb0.x, xa0.y, xb0.y, b1[0], b1[1]);
-                    xf_mma(acc[mt][1], xa0.z, xb0.z, xa0.w, xb0.w, b1[2], b1[3]);
-                    xf_mma(acc[mt][1], xa1.x, xb1.x, xa1.y, xb1.y, b1[4], b1[5]);
-                    xf_mma(acc[mt][1], xa1.z, xb1.z, xa1.w, xb1.w, b1[6], b1[7]);
+                for (int h = 0; h < 2; ++h) {
+                    const int n = n0w + 8 * h + 2 * tig;
+                    if (t0 < rows) *reinterpret_cast<__half2*>(&Y[(size_t)(base + t0) * N + n]) =
+                        __floats2half2_rn(acc[mt][h][0] * gs, acc[mt][h][1] * gs);
+                    if (t1 < rows) *reinterpret_cast<__half2*>(&Y[(size_t)(base + t1) * N + n]) =
+                        __floats2half2_rn(acc[mt][h][2] * gs, acc[mt][h][3] * gs);
                 }
             }
-            sc = nsc;
-            __syncthreads();
-        }
-        #pragma unroll
-        for (int mt = 0; mt < 4; ++mt) {
-            const int t0 = 16 * mt + gid, t1 = t0 + 8;
-            #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int n = n0w + 8 * h + 2 * tig;
-                if (t0 < rows) *reinterpret_cast<__half2*>(&Y[(size_t)(base + t0) * N + n]) =
-                    __floats2half2_rn(acc[mt][h][0] * gs, acc[mt][h][1] * gs);
-                if (t1 < rows) *reinterpret_cast<__half2*>(&Y[(size_t)(base + t1) * N + n]) =
-                    __floats2half2_rn(acc[mt][h][2] * gs, acc[mt][h][3] * gs);
-            }
-        }
+        };
+        if (Partial && rows <= 16) project(XfRowGroups<1>{});
+        else if (Partial && rows <= 32) project(XfRowGroups<2>{});
+        else if (Partial && rows <= 48) project(XfRowGroups<3>{});
+        else project(XfRowGroups<4>{});
     }
 }
 #define XF_NV4_TC_ENTRY(NAME, CVT)                                                                      \

@@ -998,6 +998,8 @@ pub const REG: &[Opt] = &[
           help: "EXL3 TP=2/TP=4 sequence-parallel prefill (on|hc|router|off); TP=4 = quarter rows (TP-4S)" },
     Opt { flag: "tp-lockstep-timeout-ms", env: "", ty: Ty::Int, def: "30000 at world > 2 (unused at world 2)", cat: Cat::Tp, scope: Scope::Head, vis: Vis::Adv,
           help: "EXL3 TP world > 2: per-wait lockstep deadline in ms (peer alive but not progressing -> abort code 12); 0 = unbounded" },
+    Opt { flag: "prefill-short-max", env: "", ty: Ty::IntRange(0, 512), def: "0", cat: Cat::Serve, scope: Scope::Local, vis: Vis::Adv,
+          help: "EXL3 single GPU: total queued text tokens to admit between prefill chunks (0 disables). At most one request per boundary, or two with chunk size >= 2048. Requires Kelly-Stall, interleaving, free lanes and no prefix cache, lane reservation or packed prefill. Short requests use the pack MTP head when DFlash2 is active." },
     Opt { flag: "prefill-slice-ms", env: "", ty: Ty::IntRange(0, 60000), def: "0", cat: Cat::Serve, scope: Scope::Local, vis: Vis::Adv,
           help: "EXL3 single GPU with prefix caching off and prefill interleaving enabled: target elapsed milliseconds per joining prefill chunk while other lanes decode. 0 keeps the fixed grid. Timing-dependent chunk sizes can change outputs. This is a target, not a latency limit." },
     Opt { flag: "prefill-interleave", env: "", ty: Ty::Int, def: "1", cat: Cat::Serve, scope: Scope::Spmd, vis: Vis::Adv,

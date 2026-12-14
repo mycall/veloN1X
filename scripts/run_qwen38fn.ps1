@@ -78,8 +78,9 @@ if ($Mode -eq 'Probe') {
             if (!($EngineArgs -match '^--kv-pool-gb(=|$)')) { $params += @('--kv-pool-gb','8') }
             if (!($EngineArgs -match '^--kv-pool-reserve-pct(=|$)')) { $params += @('--kv-pool-reserve-pct','15') }
         }
-        $params += @('--prefix-ckpt-mem-gb','0','--graph-precapture','on',
-            '--prefill-chunk','1024','--prefill-interleave','2')
+        $params += @('--prefix-ckpt-mem-gb','0','--graph-precapture','on')
+        if (!($EngineArgs -match '^--prefill-chunk(=|$)')) { $params += @('--prefill-chunk','1024') }
+        if (!($EngineArgs -match '^--prefill-interleave(=|$)')) { $params += @('--prefill-interleave','2') }
         if (!($EngineArgs -match '^--prefix-cache(=|$)')) {
             $params += @('--prefix-cache','off')
         }

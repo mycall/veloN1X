@@ -113,7 +113,11 @@ impl Exl3Scheduler {
     }
 
     pub(super) fn admit(&mut self, req: BatchRequest) {
-        self.admit_req(req, None);
+        self.admit_with_queue(req, None);
+    }
+
+    pub(super) fn admit_with_queue(&mut self, req: BatchRequest, queue: Option<PrefillQueue<'_>>) {
+        self.admit_req(req, None, queue);
         // issue #24: the prefill (if any) is over — the lane now carries its own position, or the
         // admit failed / was cancelled and the slot is free again.
         self.kv_pf = None;
@@ -178,7 +182,8 @@ impl Exl3Scheduler {
         self.vmm_wait = Some(req);
     }
 
-    fn admit_req(&mut self, mut req: BatchRequest, scoped: Option<(&[usize], crate::lane_reserve::Kind)>) {
+    fn admit_req(&mut self, mut req: BatchRequest, scoped: Option<(&[usize], crate::lane_reserve::Kind)>,
+                 queue: Option<PrefillQueue<'_>>) {
         let t_admit = std::time::Instant::now();
         // prefix cache: prefer the free lane whose snapshot is the longest prefix of this prompt,
         // then a lane with no snapshot, then any free lane.
@@ -278,7 +283,7 @@ impl Exl3Scheduler {
                 }
             }
         };
-        let pre = self.prefill_cached(free, &req.prompt, &key, req.ckpt_at, &req.tx);
+        let pre = self.prefill_cached(free, &req.prompt, &key, req.ckpt_at, &req.tx, queue);
         if let Some(p) = self.psc.as_mut() { p.vis_img = None; p.vis_src.clear(); } // VIS-2: splice data is per prefill
         match pre {
             Ok(true) => {}
@@ -526,6 +531,7 @@ this line prints once per boot)"));
             _ => None,
         };
         self.lanes[free] = Some(Lane {
+            skip_df2: self.paused_pf.is_some(),
             pos: req.prompt.len(),
             last_tok: last,
             generated: 1,
@@ -591,7 +597,7 @@ this line prints once per boot)"));
     /// LANERES1: `admit` through the reservation policy — the pick is restricted to `allowed`,
     /// `kind` drives the counter and the log line. Same post-conditions as `admit`.
     pub(super) fn admit_scoped(&mut self, req: BatchRequest, allowed: &[usize], kind: crate::lane_reserve::Kind) {
-        self.admit_req(req, Some((allowed, kind)));
+        self.admit_req(req, Some((allowed, kind)), None);
         self.kv_pf = None;
         self.publish_kv();
     }

@@ -192,6 +192,60 @@ impl Exl3Scheduler {
         }
     }
 
+    /// Admit short text prompts at a completed chunk boundary.
+    /// The outer request keeps its KV and recurrent state. Only the head-fill
+    /// carry survives across chunks in the shared text prefill scratch.
+    fn admit_short_between_chunks(&mut self, q: &mut PrefillQueue<'_>, slot: usize, remaining: usize) -> Result<()> {
+        let occupied = 1 + self.lanes.iter().filter(|l| l.is_some()).count();
+        if occupied >= self.lanes.len() || self.fatal.is_some() { return Ok(()); }
+        while let Ok(req) = q.rx.try_recv() {
+            if occupied + q.waiting.len() >= self.lanes.len() { crate::metrics::over_cap_queued(); }
+            q.waiting.push_back(req);
+        }
+        // Share one carry save and one token budget. Count the suspended
+        // prompt as occupied even though it has no installed decode lane.
+        let mut budget = q.limit.min(remaining.saturating_sub(1));
+        let slots = slice::short_slots(self.chunk, self.lanes.len() - occupied);
+        let resume = self.last_resume;
+        let mut saved = false;
+        for _ in 0..slots {
+            q.waiting.retain(|r| !r.tx.is_closed());
+            let Some(i) = crate::kelly_sched::pick_admission_idx(
+                q.waiting.len(), crate::kelly_sched::sched_policy(), std::time::Instant::now(),
+                |i| (q.waiting[i].prompt.len(), q.waiting[i].received_at),
+            ) else { break };
+            // Recheck policy and the single-chunk limit after each admission.
+            // An aged or ineligible winner keeps its place.
+            let req = &q.waiting[i];
+            let len = req.prompt.len();
+            let cap = crate::kelly_sched::prefill_chunk_size(
+                crate::kelly_sched::chunked_prefill_mode(), self.chunk, self.chunk,
+                self.lanes.iter().filter(|l| l.is_some()).count(),
+            );
+            if !req.image_spans.is_empty() || len == 0 || len > budget.min(cap) { break; }
+            if !saved {
+                self.model.pf_carry_to_slot(self.psc.as_mut().unwrap(), slot)?;
+                self.paused_pf = self.kv_pf.take();
+                saved = true;
+            }
+            self.admit(q.waiting.remove(i).unwrap());
+            if let Some(deferred) = self.vmm_wait.take() {
+                q.waiting.insert(i, deferred);
+                break;
+            }
+            budget -= len;
+            crate::drprintln!("[exl3-serve] prefill slot={slot} yielded to {len}-token prompt with {remaining} rows left");
+            if budget == 0 || self.fatal.is_some() { break; }
+        }
+        if !saved { return Ok(()); }
+        self.kv_pf = self.paused_pf.take();
+        self.last_resume = resume;
+        self.publish_kv();
+        if let Some(f) = &self.fatal { anyhow::bail!("short admission stopped engine: {f}"); }
+        self.model.pf_carry_from_slot(self.psc.as_mut().unwrap(), slot)?;
+        Ok(())
+    }
+
     /// Prefill one lane's prompt into its slot, chunked (S-A3-f-b): C tokens per
     /// forward sweep through the wide-M path. The final sweep's last token is
     /// NOT processed here — see the S-A3-h seam contract below.
@@ -220,7 +274,8 @@ impl Exl3Scheduler {
     /// for text.
     fn prefill_range(&mut self, slot: usize, prompt: &[u32], key: &[u32], from: usize, to: usize,
                      tx: Option<&crate::server::TokTx>, aligned: bool,
-                     tail: Option<usize>, realign: bool, sys_split: Option<usize>) -> Result<bool> {
+                     tail: Option<usize>, realign: bool, sys_split: Option<usize>,
+                     mut queue: Option<PrefillQueue<'_>>) -> Result<bool> {
         let tp = std::time::Instant::now();
         let base_c = self.chunk.max(1);
         let n_dec = self.lanes.iter().filter(|l| l.is_some()).count();
@@ -268,6 +323,12 @@ impl Exl3Scheduler {
         } else {
             crate::exl3_forward::plan_grid(from, n, c, realign, tail, cap, absorb, aligned)
         };
+        // Only reshape a plain fixed grid when short-request admission is
+        // enabled. Leave active decodes and all checkpoint boundaries alone.
+        if queue.is_some() && n_dec == 0 && from == 0 && !aligned && !realign
+            && tail.is_none() && sys_split.is_none() {
+            slice::balance_opening(&mut grid, c);
+        }
         if target_ms == 0 && (absorb.is_some() || c > 2048) {
             let nchunks = grid.len();
             // TP-4X1 receipts: the grid actually run (only with the new options on; default logs unchanged)
@@ -280,6 +341,7 @@ impl Exl3Scheduler {
             crate::drprintln!("[exl3-serve] prefill grid slot={slot} n={} (pos {from}..{n}) C={c}: {nchunks} chunk(s), rows {shown}{}",
                      n - from, if absorb.is_some() { " (absorb-tail)" } else { "" });
         }
+        let mut admission_ms = 0.0;
         let mut gi = 0;
         while let Some(&end) = grid.get(gi) {
             gi += 1;
@@ -316,8 +378,10 @@ impl Exl3Scheduler {
             // captured the backbone hiddens of rows pos..end during the sweep that just
             // finished (cols = what this chunk actually ran), so the ring is current for the
             // lane's first speculative round after the prefill.
-            if let Some(round) = self.df2.as_mut() {
-                self.model.df2_prime_window(round, pos, end - pos)?;
+            if self.paused_pf.is_none() {
+                if let Some(round) = self.df2.as_mut() {
+                    self.model.df2_prime_window(round, pos, end - pos)?;
+                }
             }
             if aligned && sys_split.map_or(true, |se| end <= se || se % c == 0 || realign) {
                 if let Some(st) = self.wp16.as_mut() {
@@ -358,6 +422,11 @@ impl Exl3Scheduler {
             // this prompt arrived get their steps now.
             if interleave_point(self.interleave, tx.is_some(), end, n) {
                 let t_il = std::time::Instant::now();
+                if let Some(q) = queue.as_mut() {
+                    self.admit_short_between_chunks(q, slot, n - end)?;
+                }
+                let t_decode = std::time::Instant::now();
+                admission_ms += t_decode.duration_since(t_il).as_secs_f64() * 1e3;
                 let ran = self.interleave_steps(slot)?;
                 if target_ms > 0 {
                     let elapsed = t_il.duration_since(t_chunk).as_millis() as u64;
@@ -367,7 +436,7 @@ impl Exl3Scheduler {
                 il_points += usize::from(ran > 0);
                 il_steps += ran;
                 if ran > 0 {
-                    il_ms += t_il.elapsed().as_secs_f64() * 1e3;
+                    il_ms += t_decode.elapsed().as_secs_f64() * 1e3;
                     // Count completed work even if the joining client disconnects.
                     crate::metrics::prefill_interleave(1, ran as u64);
                 }
@@ -383,7 +452,7 @@ impl Exl3Scheduler {
         }
         // S-A3-f-d Item 2: serve-path prefill telemetry (TTFT's main term). With --prefill-interleave
         // the decode steps run between the chunks are taken out, so the line stays the prefill's own rate.
-        let ms = tp.elapsed().as_secs_f64() * 1e3 - il_ms;
+        let ms = tp.elapsed().as_secs_f64() * 1e3 - il_ms - admission_ms;
         let done = n - from;
         crate::drprintln!("[exl3-serve] prefill slot={} n={} (pos {}..{}) in {:.1} ms ({:.0} tok/s, C={})",
                  slot, done, from, n, ms, if ms > 0.0 { done as f64 * 1e3 / ms } else { 0.0 }, c);
@@ -524,15 +593,15 @@ impl Exl3Scheduler {
     /// the next chat turn, which diverges right there — and every run is tracked (rows extend the
     /// checkpointed prefix) with its grid realigned to C. See wp16.rs T_PREFIX_TAIL_CKPT.
     pub(super) fn prefill_cached(&mut self, slot: usize, prompt: &[u32], key: &[u32], ckpt_at: Option<usize>,
-                      tx: &crate::server::TokTx) -> Result<bool> {
+                      tx: &crate::server::TokTx, queue: Option<PrefillQueue<'_>>) -> Result<bool> {
         anyhow::ensure!(key.len() == prompt.len(), "prefix key length {} != prompt length {}", key.len(), prompt.len());
         // PACKPF: this slot's prompt was already prefilled by a packed pass (pack_prefill_waiting)
         if let Some(r) = self.pf_take_done(slot, key) { return r; }
         let pl = self.prefill_plan(slot, prompt, key, ckpt_at, tx)?;
         if !pl.snapshot {
-            return self.prefill_range(slot, prompt, key, pl.from, pl.end, Some(tx), false, None, false, None);
+            return self.prefill_range(slot, prompt, key, pl.from, pl.end, Some(tx), false, None, false, None, queue);
         }
-        match self.prefill_range(slot, prompt, key, pl.from, pl.end, Some(tx), pl.tracked, pl.tail, pl.realign, pl.sys_split) {
+        match self.prefill_range(slot, prompt, key, pl.from, pl.end, Some(tx), pl.tracked, pl.tail, pl.realign, pl.sys_split, None) {
             Ok(true) => {}
             // WP02: cancelled mid-prefill — no snapshot, cache stays None. WP16: the checkpoints
             // taken so far stay (they describe prompt[..pos], rows this run did write).
@@ -863,7 +932,7 @@ impl Exl3Scheduler {
         crate::dprintln!("[wp16-xcheck] slot={slot} resumed at {q}: fresh reference prefill 0..{end} into {} slot {x}",
                  if x != slot { "scratch" } else { "the same (no free lane)" });
         model.reset_slot_for_prefill(x)?;
-        self.prefill_range(x, prompt, prompt, 0, end, None, false, None, false, None)?;
+        self.prefill_range(x, prompt, prompt, 0, end, None, false, None, false, None, None)?;
         self.segs_set(x, None, end); // PFXPOOL2: rewritten by a fresh prefill
         let mut f = model.ckpt_alloc()?;
         model.ckpt_save(x, self.psc.as_ref().unwrap(), &mut f)?;
