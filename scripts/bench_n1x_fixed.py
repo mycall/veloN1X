@@ -40,6 +40,8 @@ def prepare(rows, identity):
     if best is None or rows - count > 4:
         raise RuntimeError(f"Could not calibrate {identity}, got {count}")
     best.update(temperature=0, seed=42, max_tokens=512, stream=True, stream_options={"include_usage": True})
+    if args.sampled:
+        best.update(temperature=0.7, top_p=0.95, top_k=20, presence_penalty=0.1)
     return best, count
 
 
@@ -102,6 +104,8 @@ parser.add_argument("--port", type=int, default=9123)
 parser.add_argument("--output", type=Path, required=True)
 parser.add_argument("--token-log", type=Path, required=True)
 parser.add_argument("--reference", type=Path)
+parser.add_argument("--sampled", action="store_true",
+                    help="Exercise seeded speculative sampling and penalty rows instead of greedy decoding")
 parser.add_argument("--repetitions", type=int, default=1)
 parser.add_argument("--cells", nargs="+", default=["1x4096", "1x16384", "1x32768", "8x4096"])
 args = parser.parse_args()
@@ -126,8 +130,10 @@ for rep in range(1, args.repetitions + 1):
             wall = time.monotonic() - start
         token_hashes(args.token_log, clients)
         rate = 512 * width / wall
-        results[name] = dict(clients=clients, wall_s=wall, aggregate_tps=rate)
+        results[name] = dict(clients=clients, wall_s=wall, aggregate_tps=rate, sampled=args.sampled)
         if args.reference:
+            if ref[name].get("sampled", False) != args.sampled:
+                raise RuntimeError(f"Reference sampling mode mismatch for {name}")
             baseline = ref[name]["clients"]
             if len(baseline) != width:
                 raise RuntimeError(f"Reference width mismatch for {name}")
@@ -138,4 +144,4 @@ for rep in range(1, args.repetitions + 1):
         print(f"{name} aggregate {rate:.2f} tok/s, last first content {max(c['first_s'] for c in clients):.3f}s, "
               f"decode {[round(c['decode_tps'], 2) for c in clients]}", flush=True)
         if args.reference and mismatch:
-            raise RuntimeError(f"{name} prompt or greedy token mismatch on lanes {mismatch}")
+            raise RuntimeError(f"{name} prompt or generated token mismatch on lanes {mismatch}")

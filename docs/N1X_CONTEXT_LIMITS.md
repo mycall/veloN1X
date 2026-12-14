@@ -132,6 +132,12 @@ python scripts/bench_n1x_coding.py --port 9000 --token-log target/interactive.lo
 python scripts/bench_n1x_fixed.py --port 9000 --token-log target/interactive.log --output target/fixed-new.json --reference target/fixed-base.json
 ```
 
+### Seeded speculative verification
+
+For a second comparison, add `--sampled --cells 1x4096 1x16384 1x32768` to both fixed benchmark commands and use separate output and reference filenames. Run each binary on a fresh server after the same coding warm-up. This mode requests seed 42, temperature 0.7, top-p 0.95, top-k 20 and a presence penalty of 0.1. Keep the speculative sampling policy identical across runs. Token hashes measure reproducibility. A changed stochastic sample needs separate evaluation for correctness.
+
+In a December 13 test, skipping the initial sampler and penalty staging before DFlash2 verification preserved the 4K trace but changed the 16K trace at output token 292 on two runs. The two modified runs reached 19.51 and 19.63 output tok/s versus 20.78 on the isolated original run. Both original 16K traces agreed. The experiment stopped at the mismatch and the original staging remains in use. The cause of the divergence is unresolved.
+
 ### Native Q8 sparse prefill attention
 
 The Windows ARM64 Q8 prefill path uses `xq_attn_sel_pq8_n1x` for eligible 256-dimensional heads with 12 query heads per KV head. It specializes the existing fused gather for Q8, stages ten selected positions per tile, uses the warp reduction result directly and writes aligned vectors. Each block unpacks keys and values, computes attention scores and updates online softmax and value accumulators. The indexer selects positions upstream. A separate reduction combines the four partial results per head. Other platforms and Q4K retain the generic gather. This change applies to prompt processing. The decode kernels are unchanged.
