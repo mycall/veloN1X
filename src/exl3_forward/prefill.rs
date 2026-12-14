@@ -136,6 +136,8 @@ impl FwdModel {
             offs_row: dev.alloc_zeros::<i32>(cfg.num_experts + 1)?,
             cnt: dev.alloc_zeros::<i32>(cfg.num_experts)?,
             moerows: dev.alloc_zeros::<i32>(1)?,
+            ple_next: None,
+            ple_ready: None,
             ple_emb: dev.alloc_zeros::<u16>(c * 2560)?,
             ple_key16: dev.alloc_zeros::<u16>(c * 10240)?,
             ple_val: dev.alloc_zeros::<u16>(c * 2560)?,
@@ -204,7 +206,16 @@ impl FwdModel {
             // only, so the rows are unchanged; no-op for the RAM table.
             #[cfg(target_os = "linux")]
             ple.prefetch_h3s_par(&h3s, 8);
-            ple.rows_par(&h3s, rows, false)?;
+            if let Some(prepared) = psc.ple_ready.take().and_then(|job| job.consume(&h3s)) {
+                rows.copy_from_slice(&prepared);
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| crate::rprintln!("[N1X] consumed {c} prepared SSD embedding rows"));
+            } else {
+                ple.rows_par(&h3s, rows, false)?;
+            }
+            if let Some(next) = psc.ple_next.take() {
+                psc.ple_ready = ple::PreparedRows::start(Arc::clone(ple), next);
+            }
             if ple_xcheck_on() {
                 let mut refr = vec![0u16; c * 2560];
                 ple.rows_par(&h3s, &mut refr, true)?;

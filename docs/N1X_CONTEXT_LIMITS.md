@@ -1055,3 +1055,43 @@ First content took 61.495 s with default attention and 56.722 s with
 Tensor Core attention. Both produced all three correct arrays and matched
 the uncached greedy traces. These three questions do not establish general
 quality equivalence for the alternate arithmetic.
+
+### Prepare SSD embeddings while the current chunk runs
+
+For a single coding client on Windows ARM64 with FP4-Local weights and SSD
+PLE storage, add `--n1x-ple-ahead`. For example, the tested setup used
+
+```powershell
+.\scripts\run_n1x.ps1 -Profile Interactive -EngineArgs @('--spec-sampling','replay','--n1x-ple-ahead')
+```
+
+This option is off by default. Instead of warming pages for the next
+chunk and subsequently reading those pages again, a CPU worker gathers
+and decodes its embeddings once during the current forward pass. A
+4,096-row result occupies 20 MiB of host storage. The scheduler compares
+the entire predicted sequence of three-token histories with the actual
+one before copying into the pinned staging buffer. A mismatch, read
+failure or unavailable worker falls back to the synchronous gather.
+The live slot history advances only on the serving path. An already
+started read can finish after cancellation. Active decodes, between-chunk
+admission, adaptive grids and tensor parallelism keep the page warmup path.
+
+For the pinned 74,758-token Rust request, stream time attributed to PLE
+fell from 22.07 to 1.91 seconds. This measures the wait exposed to the
+forward pass, excluding work hidden behind GPU execution. With profiling
+enabled, first content changed from 61.495 to 42.528 seconds. With the
+option enabled and profiling off, the same request took 42.872 seconds
+to first content and the follow-ups took 0.416 and 0.430 seconds.
+
+The less diverse 128K fixed prompt improved from 74.479 to 73.569 seconds
+to first content. Both that prompt and a separate 16K prompt matched
+all 512 plain sampled output IDs each. On the 16K run, `--ple-xcheck
+--log-level debug` compared all 41,940,480 prefill f16 values with the
+serial reader, including the partial final chunk. Zero differences.
+
+A final control using the same release binary with profiling and preparation
+both off measured 61.231 seconds to first content. Preparing rows reduced
+that wait by 18.359 seconds (30.0%). All Rust runs used fresh servers and
+matched the three graded reference answers and their token traces.
+The page cache was not flushed between runs. No concurrent speedup is
+inferred from the single-client measurement.

@@ -636,7 +636,7 @@ pub struct FwdModel {
     kv_fmt: u32,
     max_pos: usize,
     pub bytes_per_round: u64,
-    ple: Option<PleDev>,
+    ple: Option<Arc<PleDev>>,
     ple_state: CudaSlice<u16>,              // [W*10240*9] f16 conv state (rolled per step)
     ple_hist: std::sync::Mutex<Vec<i32>>, // [W*2] ring: last two ids per lane
     /// The PLE history fill / reset token (248046 for trellis packs; config.eos_token_id for FP4L).
@@ -1124,6 +1124,8 @@ pub struct PrefillScratch {
     cnt: CudaSlice<i32>,
     moerows: CudaSlice<i32>,
     // PLE
+    ple_next: Option<Vec<[i32; 3]>>,
+    ple_ready: Option<ple::PreparedRows>,
     ple_emb: CudaSlice<u16>,
     ple_key16: CudaSlice<u16>,
     ple_val: CudaSlice<u16>,

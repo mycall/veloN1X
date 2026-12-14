@@ -351,7 +351,10 @@ impl Exl3Scheduler {
                 // Lookahead only warms the page cache. Predict the current width.
                 self.model.ple_warm_ahead(prompt, end, (end + width).min(n));
             } else if let Some(&next_end) = grid.get(gi) {
-                self.model.ple_warm_ahead(prompt, end, next_end);
+                if n_dec != 0 || queue.is_some() || self.paused_pf.is_some()
+                    || !self.model.plan_ple_ahead(self.psc.as_mut().unwrap(), prompt, end, next_end) {
+                    self.model.ple_warm_ahead(prompt, end, next_end);
+                }
             }
             // (re-borrowed per chunk: the interleave hook at the end of the body needs all of self)
             let psc = self.psc.as_mut().unwrap();

@@ -2171,7 +2171,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
             kv_fmt,
             max_pos,
             bytes_per_round: bytes_round,
-            ple,
+            ple: ple.map(Arc::new),
             ple_state,
             ple_hist: std::sync::Mutex::new(vec![ple_eos; width * 2]),
             ple_eos,

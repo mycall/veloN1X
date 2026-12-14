@@ -318,6 +318,8 @@ pub const REG: &[Opt] = &[
     Opt { flag: "fp4l-e2m1", env: "", ty: Ty::Choice(&["cvt", "int"]), def: "cvt", cat: Cat::Exl3, scope: Scope::Spmd, vis: Vis::Adv,
           help: "FP4-Local packs: the E2M1 decode inside the NVFP4 expert kernels — cvt (the SM12x cvt.rn.f16x2.e2m1x2, default) or int (the exact integer twin; A/B and fallback). Both produce the same f16 bits. Rides TpConfig" },
     #[cfg(all(windows, target_arch = "aarch64"))]
+    Opt { flag: "n1x-ple-ahead", env: "", ty: Ty::Flag, def: "off", cat: Cat::Exl3, scope: Scope::Local, vis: Vis::Adv,
+          help: "Prepare the next solo FP4 SSD embedding chunk on CPU during GPU prefill (Windows ARM64)" },
     Opt { flag: "n1x-fuse-expert-gate", env: "", ty: Ty::Bool, def: "on", cat: Cat::Exl3, scope: Scope::Local, vis: Vis::Adv,
           help: "Fuse 2560x640 NVFP4 expert gate/up projections and SiLU in native N1X prefill with E2M1 hardware conversion. Set off to run the activation in a separate kernel." },
     #[cfg(all(windows, target_arch = "aarch64"))]

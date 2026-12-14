@@ -8,6 +8,45 @@ mod read_ahead;
 #[cfg(all(windows, target_arch = "aarch64"))]
 mod row_reuse;
 
+/// One speculative CPU gather. Never touch the live slot history or GPU
+/// buffers on the worker. Only the normal prefill path publishes the rows.
+pub(super) struct PreparedRows {
+    worker: std::thread::JoinHandle<Result<(Vec<[i32; 3]>, Vec<u16>)>>,
+}
+
+impl PreparedRows {
+    pub(super) fn start(table: Arc<PleDev>, histories: Vec<[i32; 3]>) -> Option<Self> {
+        let worker = std::thread::Builder::new().name("ple-ahead".into()).spawn(move || {
+            let mut rows = vec![0; histories.len() * 2560];
+            table.rows_par(&histories, &mut rows, false)?;
+            Ok((histories, rows))
+        }).ok()?;
+        Some(Self { worker })
+    }
+
+    pub(super) fn consume(self, actual: &[[i32; 3]]) -> Option<Vec<u16>> {
+        // Prefix restoration, cancellation or a different schedule can change
+        // the history. Retry the ordinary gather on any mismatch or I/O error.
+        let (predicted, rows) = self.worker.join().ok()?.ok()?;
+        (predicted == actual).then_some(rows)
+    }
+}
+
+impl FwdModel {
+    pub(crate) fn plan_ple_ahead(&self, psc: &mut PrefillScratch, prompt: &[u32], from: usize, to: usize) -> bool {
+        if !cfg!(all(windows, target_arch = "aarch64")) || self.tp.is_some()
+            || crate::opts::var(crate::opt!("n1x-ple-ahead")).is_err()
+            || !self.ple.as_ref().is_some_and(|p| p.fx.is_some() && p.ram.get().is_none())
+            || !wp05_on("par") || psc.wp05.is_none() || from < 2 || to <= from || to > prompt.len()
+            || to - from > psc.c {
+            return false;
+        }
+        psc.ple_next = Some(prompt[from - 2..to].windows(3)
+            .map(|w| [w[0] as i32, w[1] as i32, w[2] as i32]).collect());
+        true
+    }
+}
+
 /// WP05 escape (diagnostics / A-B / bisect): --wp05-off=1 (or `all`) restores every pre-WP05
 /// host path; a comma list disables single parts: `row` (embed_row group decode -> per-bit
 /// decode), `par` (prefill PLE: parallel build + pinned async upload -> sequential +
