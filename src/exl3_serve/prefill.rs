@@ -368,25 +368,25 @@ impl Exl3Scheduler {
             }
             let toks: Vec<i32> = prompt[pos..end].iter().map(|&t| t as i32).collect();
             let t_chunk = std::time::Instant::now();
-            self.model.prefill_chunk(psc, &toks, pos, slot, false, None)?;
+            // Keep full capture on tensor-parallel ranks so collective calls
+            // stay identical even when only the head owns the draft round.
+            let live = if self.df2.is_some() && self.paused_pf.is_none() {
+                use crate::dflash2::round::{prime, ring};
+                prime::capture_rows(toks.len(), n - end, ring(), n_dec != 0 || queue.is_some())
+            } else {
+                0
+            };
+            let draft_rows = if self.tp.is_some() { toks.len() } else { live };
+            self.model.prefill_serve_chunk(psc, &toks, pos, slot, draft_rows)?;
             if sched_trace_on() {
                 crate::rprintln!("[sched-trace] t={:.3} prefill slot={slot} rows={} end={end} of {n} ms={:.2}", wall_now(),
                                  end - pos, t_chunk.elapsed().as_secs_f64() * 1e3);
             }
             crate::metrics::sched_touch(); // H3: prefill chunk COMPLETE (long prefill stays live)
-            // ISSUES[94] DF2: prime the draft ring with this chunk's window — the prime sink
-            // captured the backbone hiddens of rows pos..end during the sweep that just
-            // finished (cols = what this chunk actually ran), so the ring is current for the
-            // lane's first speculative round after the prefill.
-            if self.paused_pf.is_none() {
+            // Captured rows begin at column zero and retain their absolute positions.
+            if live != 0 {
                 if let Some(round) = self.df2.as_mut() {
-                    // With no intervening consumer, later chunks overwrite
-                    // this entire window before the first draft can read it.
-                    // Keep eager priming when a lane can run between chunks.
-                    use crate::dflash2::round::{prime, ring};
-                    if prime::needs_prime(n - end, ring(), n_dec != 0 || queue.is_some()) {
-                        self.model.df2_prime_window(round, pos, end - pos)?;
-                    }
+                    self.model.df2_prime_window(round, end - draft_rows, draft_rows)?;
                 }
             }
             if aligned && sys_split.map_or(true, |se| end <= se || se % c == 0 || realign) {

@@ -283,7 +283,14 @@ impl FwdModel {
     pub fn prefill_chunk(&self, psc: &mut PrefillScratch, toks: &[i32], pos0: usize,
                          slot: usize, want_logits: bool, ld: Option<&LadderCtx>) -> Result<()> {
         let segs = [PfSeg { r0: 0, n: toks.len(), pos0, slot }];
-        self.prefill_segs_inner(psc, toks, &segs, want_logits, ld)
+        self.prefill_segs_inner(psc, toks, &segs, want_logits, ld, toks.len())
+    }
+
+    /// Capture only the suffix consumed by the scheduler's next draft prime.
+    pub(crate) fn prefill_serve_chunk(&self, psc: &mut PrefillScratch, toks: &[i32], pos0: usize,
+                                     slot: usize, draft_rows: usize) -> Result<()> {
+        let segs = [PfSeg { r0: 0, n: toks.len(), pos0, slot }];
+        self.prefill_segs_inner(psc, toks, &segs, false, None, draft_rows)
     }
 
     /// PACKPF (idea and first implementation: GitHub andersc, veloGB10 fork, PACK-PF): ONE prefill
@@ -308,7 +315,7 @@ impl FwdModel {
             return self.pf_carry_to_slot(psc, sg.slot);
         }
         LT_SEGS.with(|v| *v.borrow_mut() = segs.iter().map(|sg| sg.n).collect());
-        let r = self.prefill_segs_inner(psc, toks, segs, false, None);
+        let r = self.prefill_segs_inner(psc, toks, segs, false, None, toks.len());
         LT_SEGS.with(|v| v.borrow_mut().clear());
         r
     }
@@ -367,9 +374,10 @@ impl FwdModel {
     pub fn pf_rows_cap(&self, psc: &PrefillScratch) -> usize { psc.c.min(psc.toks.len()).min(psc.pos_rows.len()) }
 
     fn prefill_segs_inner(&self, psc: &mut PrefillScratch, toks: &[i32], segs: &[PfSeg],
-                          want_logits: bool, ld: Option<&LadderCtx>) -> Result<()> {
+                          want_logits: bool, ld: Option<&LadderCtx>, draft_rows: usize) -> Result<()> {
         crate::thermal::pace(); // NIGHT1: the thermal governor (every rank, once per prefill pass)
         let c = toks.len();
+        anyhow::ensure!(draft_rows <= c, "draft capture exceeds prefill rows");
         anyhow::ensure!(!segs.is_empty(), "prefill_segs: no segments");
         let multi = segs.len() > 1;
         let (pos0, slot) = (segs[0].pos0, segs[0].slot);
@@ -824,16 +832,15 @@ impl FwdModel {
             let ymlp_p = *psc.moe_out.device_ptr() as u64;
             if pf_defer { pend = Some(ymlp_p); } else { self.hc_post_rows_sp(&l, psc, ymlp_p, c, spl(li))?; }
             // EXL27C-DF2 (fwd): the DFlash2 PROMPT-PRIME tap - the same post-MLP-inject
-            // residual into the PRIME sink's rows [0, c) (trunk-identical: gpu.rs's S5F
-            // prefill capture writes rows [0, n); the serve agent then calls
-            // df2_prime_window(round, pos_start, c) per chunk). Flushing a deferred inject
+            // residual from the live suffix into PRIME sink rows [0, draft_rows).
+            // The serve agent primes at pos_start + c - draft_rows. Flushing a deferred inject
             // before the tap is bitwise the fused path.
             // P7-TP2: under TP sequence-parallel prefill psc.resid holds only this rank's
             // OWN rows (hc_post_rows_sp's lo*h*hcn offset), so the tap all-gathers the
             // peer's rows first - the same gather the pack head fill does at chunk end.
             // Both ranks then capture identical full rows [0, c). Gathered peer rows are
             // inert downstream: every SP op in the loop reads/writes own rows only.
-            if self.df2_prime.is_some()
+            if draft_rows != 0 && self.df2_prime.is_some()
                 && self.cfg.hidden_size == crate::dflash2::geom().hidden {
                 if let Some(kk) = crate::dflash2::geom().tap_layers.iter().position(|&x| x == li) {
                     // FLASHNEXT-DF2-B (TP=2 boot, 2026-10-23): under --tp-prefill-overlap the
@@ -853,11 +860,12 @@ impl FwdModel {
                         let rw = self.cfg.hc_count.max(1) * self.cfg.hidden_size;
                         tp.sp_all_gather(&l, *psc.resid.device_ptr() as u64, rw * 4, &s)?;
                     }
+                    let pitch = self.cfg.hc_count.max(1) * self.cfg.hidden_size;
+                    let offset = (c - draft_rows) * pitch * std::mem::size_of::<f32>();
                     crate::dflash2::capture::capture_prime_f32(
                         &self.dev, l.stream, self.df2_prime.as_ref().unwrap(),
-                        *psc.resid.device_ptr() as u64,
-                        self.cfg.hc_count.max(1) * self.cfg.hidden_size,
-                        self.cfg.hidden_size, self.cfg.hc_count.max(1), c, kk)?;
+                        *psc.resid.device_ptr() as u64 + offset as u64, pitch,
+                        self.cfg.hidden_size, self.cfg.hc_count.max(1), draft_rows, kk)?;
                 }
             }
             // TP-SP2 G-T1-b fault injection (--xtp-sp-fault, the xtp probe's sequence-parallel run on ONE

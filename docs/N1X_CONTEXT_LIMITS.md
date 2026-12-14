@@ -937,3 +937,33 @@ answers and token traces matched the uncached reference. First content took
 4K prompts reached 57.87 aggregate output tok/s including prefill and matched
 all 4,096 plain token IDs. This is essentially flat against the previous
 57.98 tok/s run.
+
+### Capturing only the live DFlash2 rows
+
+The single-GPU EXL3 scheduler now passes the live row count to the target
+forward pass. For a solo prompt with no admission queue, each chunk captures
+only the part that overlaps the final draft window. With active decodes or
+a queue, every chunk preserves its own newest window. Full target attention
+still runs on every prompt row. Tensor-parallel ranks retain full capture
+to keep collective calls aligned.
+
+A cold 131,072-token prompt has 131,071 prefill rows before the seam token.
+At five taps, 2,560 hidden values and two bytes per value, capturing 2,048
+rows instead saves about 3.30 GB of logical writes to the draft buffer.
+This is a layout calculation, not a hardware memory counter. The CPU test
+also checks the interleaved ring after each chunk and the total number of
+rows captured across each solo prompt.
+
+Using the same Interactive k=3 replay setup as the preceding section,
+compare with release `a631e3d` on fresh servers. First content on the 128K
+request changed from 74.813 to 74.489 s, with 5.617 to 5.630 output tok/s
+including prefill. The 512 IDs matched plain decoding. Both runs accepted
+241 draft tokens in 199 rounds. On Rust sources pinned to `1741f33`, all
+three answers and traces matched with first content at 61.798, 0.351 and
+0.450 s. Both coding runs accepted 48 draft tokens in 16 rounds. These are
+single observations with thermal pacing, too close to establish a speedup.
+
+At eight simultaneous 4K prompts, all 4,096 IDs matched plain decoding.
+Aggregate throughput moved from 57.87 to 57.52 tok/s. Each run recorded
+only one DFlash2 round, so this workload mainly checks the shared serving
+path. No multi-GPU measurements were taken.
