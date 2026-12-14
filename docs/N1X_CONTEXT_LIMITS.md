@@ -97,6 +97,69 @@ The Coding preset leaves prefix reuse off. To enable bounded prompt-end reuse, r
 
 On a 2,557-token Rust follow-up, a fresh server reused 2,526 tokens from the prior turn. Total request time for 15 generated tokens was 742 ms, versus 2,638 ms cold. All generated IDs matched. The first generated token's log probability changed from −0.083995 to −0.086370. An exact repeat reused 2,556 tokens and matched all reported log probabilities. These single observations explain the opt-in default for users who require identical model scores.
 
+### Interactive coding profile
+
+Use `.\scripts\run_n1x.ps1 -Profile Interactive` for a primary coding session with occasional concurrent clients. The original Coding profile remains the default. Interactive uses prompt-end snapshots, 4,096-row solo prefill, a 2,048-row cap when other lanes decode, two interleaved steps, and a DFlash2 verification limit of three. The draft still produces seven proposals. Capping verification reduces work on proposals that would have been rejected. A run with four verified proposals was slightly faster at 4K and slower at both 16K and 32K. The limit only applies when DFlash2 is selected.
+
+When several long requests are ready, the scheduler gives active clients a decode turn before starting the next large prefill. This matters even when one entire prompt fits into a single batch. Prefix caching keeps the separate short-prompt admission path off, so a short arrival during a lone long prefill can still wait for that prefill to finish. Use the [early admission configuration](#optional-admission-between-chunks) for that workload.
+
+On 2026-12-13 a three-turn code-reading test used 18,798 to 19,008 input tokens from `scheduler.rs`, `prefill_slice.rs` and `admission.rs` at revision `a8526fb`. It asks for the outputs of three Rust functions with concrete arguments. The uncached control took 18.52, 13.06 and 13.31 seconds to first content. Interactive took 17.78, 0.33 and 0.41 seconds, reusing 18,797 and 18,865 prompt tokens on the follow-ups. All answers were correct and all generated token IDs matched. The measured times include a cold first request. Editing early messages, switching models or evicting a lane's snapshot can prevent reuse.
+
+The fixed-length benchmark adapts the record generator and run ID from the November 8 `n1x-ai` speed matrix. It calibrates with this server's tokenizer, uses greedy chat requests with thinking enabled at xhigh effort and requires exactly 512 generated tokens per stream with zero cached input tokens. The historical run used pre-rendered completions and a different runtime. Its rates do not directly rank these engines. The fixed-length test measures speed and checks for output drift. The Rust questions and the eight thinking-mode answer checks measure correctness separately.
+
+| Workload | Control output tok/s | Interactive output tok/s | Interactive time to first content | Interactive decode tok/s |
+|---|---:|---:|---:|---:|
+| One client, 4K | 26.48 | 28.49 | 2.78 s | 33.64 |
+| One client, 16K | 18.95 | 21.45 | 9.31 s | 35.10 |
+| One client, 32K | 13.83 | 15.75 | 18.45 s | 36.37 |
+| Eight clients, 4K each | 61.62 | 62.38 | 21.63 s (last client) | 9.89 (mean per client) |
+
+These are individual runs on the 96 GB N1X with DotH, DFlash2, eight lanes and Q8 KV. The control used the earlier 2,048-row configuration with early admission, a 65,536-token ceiling and a 6 GB lazy KV pool. Interactive used a 262,144-token ceiling and an 8 GB pool. The profile comparison changes multiple settings. The eight-client control and Interactive generated the same 4,096 output tokens. With a fixed 4,096-row chunk and no active-lane cap the eight clients reached 65.22 tok/s, but the longest gap was 16.00 s. The active-lane cap and decode turn reduced it to 2.00 s. Interactive source build `95e2a6f006405aa4` passed all eight thinking-mode cases with identical token traces.
+
+Start a dedicated server with `-DumpTokens` and redirect its output to the specified log. Keep the same Rust source files between runs, using `--source-dir` for a saved copy of the three files when comparing revisions. Each command requires a new output file. The following commands use PowerShell 7.
+
+```powershell
+# Control in a separate terminal
+./scripts/run_n1x.ps1 -Profile Coding -DumpTokens -EngineArgs @('--prefill-chunk','2048','--prefill-short-max','128','--max-seq-len','65536','--kv-pool-gb','6') *> target/control.log
+
+python scripts/bench_n1x_coding.py --port 9000 --token-log target/control.log --output target/code-base.json
+python scripts/bench_n1x_fixed.py --port 9000 --token-log target/control.log --output target/fixed-base.json
+
+# Restart in the server terminal
+./scripts/run_n1x.ps1 -Profile Interactive -DumpTokens *> target/interactive.log
+
+python scripts/bench_n1x_coding.py --port 9000 --token-log target/interactive.log --output target/code-new.json --reference target/code-base.json --expect-reuse
+python scripts/bench_n1x_fixed.py --port 9000 --token-log target/interactive.log --output target/fixed-new.json --reference target/fixed-base.json
+```
+
+### Native Q8 sparse prefill attention
+
+The Windows ARM64 Q8 prefill path uses `xq_attn_sel_pq8_n1x` for eligible 256-dimensional heads with 12 query heads per KV head. It specializes the existing fused gather for Q8, stages ten selected positions per tile, uses the warp reduction result directly and writes aligned vectors. Each block unpacks keys and values, computes attention scores and updates online softmax and value accumulators. The indexer selects positions upstream. A separate reduction combines the four partial results per head. Other platforms and Q4K retain the generic gather. This change applies to prompt processing. The decode kernels are unchanged.
+
+CUDA event measurements on N1X using release PTX `a6d0bdbc1eb43f59`, 512 query rows, 24 query heads, two KV heads and 2,048 to 2,051 selected positions per row gave the following median times.
+
+| KV positions | Generic gather | N1X gather | Time saved |
+|---:|---:|---:|---:|
+| 8,192 | 5.818 ms | 5.687 ms | 2.3% |
+| 32,768 | 5.817 ms | 5.629 ms | 3.2% |
+| 65,536 | 5.868 ms | 5.679 ms | 3.2% |
+
+Each entry is the median of five process medians. Each process alternated the two kernels for 16 pairs of four launches each, discarding the first pair. All 12,681,216 FP32 partial values per shape matched bit for bit. Smaller two- and four-split cases also cover empty selections, masked IDs, tile boundaries and two cache slots. To reproduce, set `$ptx` to the release PTX directory and run the following commands with the server stopped.
+
+```powershell
+./tests/n1x/driver_checks.cmd $ptx target/n1x-qsa-checks
+1..5 | ForEach-Object {
+    ./target/n1x-qsa-checks/dense_keys.exe "$ptx/exl3_bench.ptx" "$ptx/gpu_batch.ptx" --bench-q8
+    if ($LASTEXITCODE) { throw 'Q8 check failed' }
+}
+```
+
+With Interactive and the new kernel, the same 4K, 16K and 32K requests measured 29.68, 22.01 and 15.96 output tok/s including prefill. Time to first content was 2.68, 9.12 and 18.25 seconds. Eight simultaneous 4K clients reached 63.51 aggregate tok/s with a longest observed streaming gap of 1.49 seconds. The server logged thermal pacing at 85 °C during the 32K and eight-client tests. Clocks and decode speeds varied between runs, so only the paired device timings isolate the kernel change.
+
+With the same release and `--df2-k 2`, the single-client rates were 28.25, 22.01 and 15.82 tok/s with identical generated IDs. The three-token limit performed better at 4K and was close at both longer lengths, so Interactive keeps three. These are single observations per workload.
+
+All 5,632 fixed-length generated IDs matched the control. The three Rust answers and eight thinking-mode answers were correct with identical generated IDs. The Rust follow-ups reused 18,797 and 18,865 input tokens and streamed their first content in 0.33 and 0.40 seconds. These checks cover the measured greedy prompts. They do not establish accuracy across arbitrary prompts or sampling settings.
+
 ### Native decode kernel changes
 
 On the 6,144-core N1X the 2,560 × 640 FP4 gate/up projection uses one outstanding 128-column weight block per warp for a single input row. Multi-row verification keeps two. DFlash2 now runs two query heads per block for its 32-query-head, eight-KV-head, 128-dimensional, eight-row, 2,048-window draft on native Windows ARM64. Both heads reuse each KV load and retain their own softmax reductions. Shared memory is sized for the entire window during CUDA graph capture.

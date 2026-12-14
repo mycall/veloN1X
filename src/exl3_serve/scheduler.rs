@@ -281,12 +281,19 @@ impl Exl3Scheduler {
         // they used to be refused as "server busy", which reached a non-streaming client as an
         // empty HTTP 200. A client that hangs up while queued is dropped before admission.
         let mut waiting: std::collections::VecDeque<BatchRequest> = std::collections::VecDeque::new();
-        let short_max = if self.tp.is_none() && self.interleave > 0 && !self.prefix_on
-            && self.reserve.is_none() && !packpf_on() && self.lanes.len() > 1
+        let can_yield = self.tp.is_none() && self.interleave > 0 && self.reserve.is_none()
+            && !packpf_on() && self.lanes.len() > 1;
+        let short_max = if can_yield && !self.prefix_on
             && crate::kelly_sched::sched_policy() == crate::kelly_sched::SchedPolicy::KellyStall {
             crate::opts::var(crate::opt!("prefill-short-max")).ok()
                 .and_then(|s| s.parse::<usize>().ok()).unwrap_or(0).min(512)
         } else { 0 };
+        // Yield between whole prompts even when prefix reuse rules out a
+        // nested admission. A 4K prompt can fit in one solo sweep.
+        let cap_active = can_yield && crate::kelly_sched::chunked_prefill_mode()
+            == crate::kelly_sched::ChunkedPrefillMode::Cap2048;
+        let yield_wide = self.chunk >= 2048 && (short_max > 0 || cap_active);
+        let immediate = if short_max > 0 { short_max } else { 2048 };
         if short_max > 0 {
             crate::rprintln!("[exl3-serve] between-chunk admission enabled for text prompts up to {short_max} tokens");
         }
@@ -417,7 +424,7 @@ impl Exl3Scheduler {
                 // prefill, or they wait for two wide chunks back to back.
                 // Leave the next request queued for the normal policy to pick
                 // again after the step. Short arrivals can still join now.
-                if wide_prefill_done && pick.is_some_and(|i| waiting[i].prompt.len() > short_max) {
+                if wide_prefill_done && pick.is_some_and(|i| waiting[i].prompt.len() > immediate) {
                     break;
                 }
                 let Some(req) = pick.and_then(|idx| waiting.remove(idx)) else { break };
@@ -425,7 +432,7 @@ impl Exl3Scheduler {
                     continue;
                 }
                 let early = short_max > 0 && req.image_spans.is_empty();
-                wide_prefill_done |= early && self.chunk >= 2048 && req.prompt.len() > self.chunk;
+                wide_prefill_done |= yield_wide && req.image_spans.is_empty() && req.prompt.len() > 2048;
                 let queue = early.then_some(PrefillQueue {
                     rx: &mut rx, waiting: &mut waiting, limit: short_max,
                 });

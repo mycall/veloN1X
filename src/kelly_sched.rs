@@ -12,7 +12,7 @@
 //! - **Sarathi-Serve Adaptive Chunking (`--chunked-prefill sarathi`):** keeps full `base_chunk`
 //!   (`1024`–`2048`) when no lane is decoding (0% solo cold TTFT cost!), and tightens chunks to `256` tokens
 //!   with decode piggybacking when decoding lanes are active, bounding p99 ITL stutter by `3.8x–6.6x`!
-//! - `--chunked-prefill cap512` preserves the solo chunk and caps the usual interleaved chunk at 512.
+//! - `--chunked-prefill cap512` and `cap2048` cap only the interleaved chunk.
 //!   Chunk size determines the row count passed to the model's prefill kernels.
 
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -33,6 +33,7 @@ pub enum ChunkedPrefillMode {
     Auto = 0,
     Sarathi = 1,
     Cap512 = 2,
+    Cap2048 = 3,
 }
 
 static SCHED_POLICY: AtomicU8 = AtomicU8::new(SchedPolicy::KellyStall as u8);
@@ -51,6 +52,7 @@ pub fn chunked_prefill_mode() -> ChunkedPrefillMode {
     match CHUNKED_MODE.load(Ordering::Relaxed) {
         1 => ChunkedPrefillMode::Sarathi,
         2 => ChunkedPrefillMode::Cap512,
+        3 => ChunkedPrefillMode::Cap2048,
         _ => ChunkedPrefillMode::Auto,
     }
 }
@@ -67,7 +69,8 @@ pub fn set_from_args(args: &[String]) -> anyhow::Result<(SchedPolicy, ChunkedPre
         None | Some("auto" | "interleave") => ChunkedPrefillMode::Auto,
         Some("sarathi") => ChunkedPrefillMode::Sarathi,
         Some("cap512") => ChunkedPrefillMode::Cap512,
-        Some(other) => anyhow::bail!("--chunked-prefill {other}: expected auto (default), cap512 or sarathi"),
+        Some("cap2048") => ChunkedPrefillMode::Cap2048,
+        Some(other) => anyhow::bail!("--chunked-prefill {other}: expected auto (default), cap512, cap2048 or sarathi"),
     };
     SCHED_POLICY.store(pol as u8, Ordering::Relaxed);
     CHUNKED_MODE.store(cm as u8, Ordering::Relaxed);
@@ -141,7 +144,7 @@ pub fn pick_prefill_lane(candidates: &[(usize, usize, f64)], policy: SchedPolicy
 ///   - Under `Sarathi`: returns stall-bounded chunk (`256`, tightening to `128` when `n_decoding >= 8`) so
 ///     concurrent decode ITL stays smooth even during 32K–128K prefills.
 ///   - Under `Auto`: returns `legacy_interleave_chunk` (e.g. `512` on Inkling-2, `1024` on Ling32).
-///   - Under `Cap512`: also limits this engine's interleaved chunk to 512 tokens.
+///   - Under `Cap512` or `Cap2048`: also limits the interleaved chunk to that many tokens.
 #[inline]
 pub fn prefill_chunk_size(
     mode: ChunkedPrefillMode,
@@ -155,6 +158,7 @@ pub fn prefill_chunk_size(
     match mode {
         ChunkedPrefillMode::Auto => legacy_interleave_chunk.min(solo_chunk),
         ChunkedPrefillMode::Cap512 => legacy_interleave_chunk.min(solo_chunk).min(512),
+        ChunkedPrefillMode::Cap2048 => legacy_interleave_chunk.min(solo_chunk).min(2048),
         ChunkedPrefillMode::Sarathi => {
             let target = if n_decoding >= 8 { 128 } else { 256 };
             target.min(solo_chunk)
@@ -192,6 +196,16 @@ mod tests {
         assert_eq!(prefill_chunk_size(ChunkedPrefillMode::Sarathi, 2048, 512, 4), 256);
         assert_eq!(prefill_chunk_size(ChunkedPrefillMode::Sarathi, 2048, 512, 8), 128);
         assert_eq!(prefill_chunk_size(ChunkedPrefillMode::Auto, 2048, 512, 4), 512);
+    }
+
+    #[test]
+    fn cap2048_keeps_solo_width_and_respects_existing_limits() {
+        use ChunkedPrefillMode::Cap2048;
+        assert_eq!(prefill_chunk_size(Cap2048, 4096, 4096, 0), 4096);
+        assert_eq!(prefill_chunk_size(Cap2048, 4096, 4096, 1), 2048);
+        assert_eq!(prefill_chunk_size(Cap2048, 8192, 8192, 7), 2048);
+        assert_eq!(prefill_chunk_size(Cap2048, 1024, 4096, 2), 1024);
+        assert_eq!(prefill_chunk_size(Cap2048, 4096, 512, 2), 512);
     }
 
     #[test]

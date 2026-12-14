@@ -3,7 +3,7 @@ param(
     [ValidateSet('Auto', 'Base', 'DotH')] [string] $Model = 'Auto',
     [string] $ModelsRoot = (Join-Path $env:USERPROFILE 'models'),
     [ValidateRange(1, 65535)] [int] $Port = 9000,
-    [ValidateSet('Coding','Smoke','Benchmark','Concurrent')] [string] $Profile = 'Coding',
+    [ValidateSet('Coding','Interactive','Smoke','Benchmark','Concurrent')] [string] $Profile = 'Coding',
     [switch] $DisableMtp,
     [switch] $DumpTokens,
     [Parameter(ParameterSetName = 'Fused')] [switch] $FuseExpertGate,
@@ -64,8 +64,9 @@ if ($Mode -eq 'Probe') {
     $params += '--probe-fp4l-gpu'
 } else {
     $params += @('--server','--host','127.0.0.1','--port',"$Port",'--ple-ram','ssd','--gpu-wait','block')
-    if ($Profile -in 'Coding','Concurrent') {
-        $coding = $Profile -eq 'Coding'
+    if ($Profile -in 'Coding','Interactive','Concurrent') {
+        $interactive = $Profile -eq 'Interactive'
+        $coding = $Profile -in 'Coding','Interactive'
         $context = if ($coding) { '262144' } else { '65536' }
         $packLanes = if ($Model -eq 'DotH' -and !$DisableMtp) { 'on' } else { 'off' }
         # The chat API uses the remaining context when the client omits its output budget.
@@ -79,12 +80,16 @@ if ($Mode -eq 'Probe') {
             if (!($EngineArgs -match '^--kv-pool-reserve-pct(=|$)')) { $params += @('--kv-pool-reserve-pct','15') }
         }
         $params += @('--prefix-ckpt-mem-gb','0','--graph-precapture','on')
-        if (!($EngineArgs -match '^--prefill-chunk(=|$)')) { $params += @('--prefill-chunk','1024') }
+        $chunk = if ($interactive) { '4096' } else { '1024' }
+        if (!($EngineArgs -match '^--prefill-chunk(=|$)')) { $params += @('--prefill-chunk',$chunk) }
+        if ($interactive -and !($EngineArgs -match '^--chunked-prefill(=|$)')) { $params += @('--chunked-prefill','cap2048') }
+        if ($interactive -and $DFlash2 -and !($EngineArgs -match '^--df2-k(=|$)')) { $params += @('--df2-k','3') }
         if (!($EngineArgs -match '^--prefill-interleave(=|$)')) { $params += @('--prefill-interleave','2') }
         if (!($EngineArgs -match '^--prefix-cache(=|$)')) {
-            $params += @('--prefix-cache','off')
+            $cache = if ($interactive) { 'on' } else { 'off' }
+            $params += @('--prefix-cache',$cache)
         }
-        if ($Profile -eq 'Coding' -and !($EngineArgs -match '^--prefix-pool-gb(=|$)')) {
+        if ($coding -and !($EngineArgs -match '^--prefix-pool-gb(=|$)')) {
             $params += @('--prefix-pool-gb','0')
         }
     } elseif ($Profile -eq 'Benchmark') {
