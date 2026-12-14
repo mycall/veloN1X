@@ -305,6 +305,94 @@ void test_q8_gather(CUmodule module, int splits, int positions = 8192, bool benc
                 positions, rows, samples[0][mid], samples[1][mid]);
 }
 
+// Compare the N1X launch packet against the original gather and host-staged
+// fields. Poison every output, including the extra guard on either end.
+void test_prime_gather(CUmodule module, bool benchmark) {
+    struct Inputs { int rows[16][4]; };
+    static_assert(sizeof(Inputs) == 256 && alignof(Inputs) == 4);
+    constexpr int he = 2560, tap_rows = 16, guard = -777;
+    constexpr long long win = tap_rows * he;
+    FixtureMemory source;
+    std::vector<float> taps(16 * win);
+    for (size_t i = 0; i < taps.size(); ++i) taps[i] = float(i) - 0.25f;
+    const auto src = source.upload(taps);
+    const auto old = lookup(module, "xq_gather_tap_rows");
+    const auto fused = lookup(module, "xq_gather_prime_n1x");
+    for (int m = 2; m <= 16; ++m) {
+        for (bool shared : {false, true}) {
+            FixtureMemory mem;
+            const int width = shared ? m : 16;
+            const int sid_count = shared ? 512 : width;
+            Inputs packet{};
+            std::vector<int> meta(m), tokens(width), positions(width), pairs(width * 2), ids(sid_count);
+            for (int i = 0; i < m; ++i) {
+                const int slot = (15 - i * 7) & 15;
+                tokens[i] = packet.rows[i][0] = 248000 - i;
+                positions[i] = pairs[2*i+1] = packet.rows[i][1] = 262000 - i * 103;
+                ids[i] = pairs[2*i] = packet.rows[i][2] = slot;
+                meta[i] = packet.rows[i][3] = (shared ? 0 : slot) | (((i + m) % tap_rows) << 12);
+            }
+            auto buffer = [&](size_t n) { return mem.upload(std::vector<int>(n + 2, guard)) + 4; };
+            auto a = buffer(m * he), b = buffer(m * he);
+            auto t = buffer(width), p = buffer(width), sp = buffer(width * 2), si = buffer(sid_count);
+            meta.resize(width);
+            const auto meta_dev = mem.upload(meta);
+            launch(old, m, 1, 256, a, src, meta_dev, win, he, m);
+            launch(fused, m, 1, 256, b, src, t, p, sp, si, packet, win, he, m, width, sid_count);
+            auto matches = [&](CUdeviceptr ptr, std::vector<int> expected) {
+                expected.insert(expected.begin(), guard);
+                expected.push_back(guard);
+                return expected == download<int>(ptr - 4, expected.size());
+            };
+            if (!matches(b, download<int>(a, m * he)) || !matches(t, tokens) || !matches(p, positions)
+                    || !matches(sp, pairs) || !matches(si, ids)) {
+                std::fprintf(stderr, "Prime gather mismatch at width %d, shared=%d\n", m, int(shared));
+                std::exit(3);
+            }
+            if (!benchmark || shared || (m != 2 && m != 4 && m != 8 && m != 16)) continue;
+            // Include host submission gaps in this measurement. The old path
+            // overwrites the tap indices with tokens after the gather reads them.
+            CUevent begin, end;
+            CUDA_CHECK(cuEventCreate(&begin, 0));
+            CUDA_CHECK(cuEventCreate(&end, 0));
+            auto upload = [](CUdeviceptr ptr, const std::vector<int>& v) {
+                CUDA_CHECK(cuMemcpyHtoDAsync(ptr, v.data(), v.size() * sizeof(int), nullptr));
+            };
+            std::vector<float> times[2];
+            constexpr int launches = 64;
+            for (int pair = 0; pair < 32; ++pair) {
+                for (int j = 0; j < 2; ++j) {
+                    int variant = (pair + j) % 2;
+                    CUDA_CHECK(cuEventRecord(begin, nullptr));
+                    for (int rep = 0; rep < launches; ++rep) {
+                        if (variant) {
+                            enqueue(fused, m, 1, 256, b, src, t, p, sp, si, packet, win, he, m, width, sid_count);
+                        } else {
+                            upload(t, meta);
+                            enqueue(old, m, 1, 256, a, src, t, win, he, m);
+                            upload(t, tokens);
+                            upload(p, positions);
+                            upload(sp, pairs);
+                            upload(si, ids);
+                        }
+                    }
+                    CUDA_CHECK(cuEventRecord(end, nullptr));
+                    CUDA_CHECK(cuEventSynchronize(end));
+                    float ms;
+                    CUDA_CHECK(cuEventElapsedTime(&ms, begin, end));
+                    if (pair) times[variant].push_back(ms * 1000 / launches);
+                }
+            }
+            CUDA_CHECK(cuEventDestroy(begin));
+            CUDA_CHECK(cuEventDestroy(end));
+            for (auto& v : times) std::sort(v.begin(), v.end());
+            std::printf("Prime gather %d lanes, median us: original %.3f, fused %.3f\n",
+                        m, times[0][15], times[1][15]);
+        }
+    }
+    std::puts("Prime gather, metadata, padding and guards matched at widths 2..16");
+}
+
 uint64_t kernel_build_id(CUmodule module) {
     FixtureMemory memory;
     auto buffer = memory.upload(std::vector<uint64_t>{0});
@@ -315,8 +403,9 @@ uint64_t kernel_build_id(CUmodule module) {
 
 int main(int argc, char** argv) {
     const bool benchmark = argc == 4 && std::strcmp(argv[3], "--bench-q8") == 0;
-    if (argc != 3 && !benchmark) {
-        std::fprintf(stderr, "Usage: dense_keys.exe exl3_bench.ptx gpu_batch.ptx [--bench-q8]\n");
+    const bool bench_prime = argc == 4 && std::strcmp(argv[3], "--bench-prime") == 0;
+    if (argc != 3 && !benchmark && !bench_prime) {
+        std::fprintf(stderr, "Usage: dense_keys.exe exl3_bench.ptx gpu_batch.ptx [--bench-q8|--bench-prime]\n");
         return 1;
     }
     CUDA_CHECK(cuInit(0));
@@ -342,6 +431,7 @@ int main(int argc, char** argv) {
     test_sparse_boundary(kernels);
     test_q8_gather(exl3, 4);
     test_q8_gather(exl3, 2);
+    test_prime_gather(exl3, bench_prime);
     if (benchmark) {
         for (int positions : {8192, 32768, 65536}) test_q8_gather(exl3, 4, positions, true);
     }

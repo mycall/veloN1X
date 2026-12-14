@@ -223,6 +223,8 @@ pub(crate) const MODULE_FNS: &[&str] = &[
     "xq_attn_kv_prefill",
     "xq_attn_kv_prefill_pairs",
     "xq_gather_tap_rows",
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    "xq_gather_prime_n1x",
     // PQ8 item 1: row-parallel twin of xq_attn_kv_prefill (grid c*nkv, bit-identical bytes)
     "xq_attn_kv_prefill_rows",
     "xq_attn_prefill_q",

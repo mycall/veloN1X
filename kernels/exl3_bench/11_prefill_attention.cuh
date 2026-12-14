@@ -128,6 +128,41 @@ extern "C" __global__ void xq_gather_tap_rows(float* __restrict__ dst, const flo
     for (int j = threadIdx.x; j < he; j += blockDim.x) d[j] = s[j];
 }
 
+#ifdef _WIN32
+// One launch parameter per shared step. tap_slot can differ from slot when
+// the shared-tap diagnostic is enabled. Keep actual KV slots unmodified.
+struct XqPrimeRows {
+    struct Row { int token, pos, slot, tap; } rows[16];
+};
+static_assert(sizeof(XqPrimeRows) == 256 && alignof(XqPrimeRows) == 4);
+extern "C" __global__ void xq_gather_prime_n1x(
+        float* __restrict__ dst, const float* __restrict__ src,
+        int* __restrict__ toks, int* __restrict__ pos, int* __restrict__ pairs,
+        int* __restrict__ sids, const __grid_constant__ XqPrimeRows inputs,
+        long long win_f, int he, int count, int width, int sid_count) {
+    XQ_PDL_ENTRY();
+    const int i = blockIdx.x;
+    if (i >= count) return;
+    const auto row = inputs.rows[i];
+    if (threadIdx.x == 0) {
+        toks[i] = row.token;
+        pos[i] = row.pos;
+        pairs[2 * i] = row.slot;
+        pairs[2 * i + 1] = row.pos;
+        sids[i] = row.slot;
+    }
+    if (i == 0) {
+        for (int j = count + threadIdx.x; j < width; j += blockDim.x) {
+            toks[j] = pos[j] = pairs[2 * j] = pairs[2 * j + 1] = 0;
+        }
+        for (int j = count + threadIdx.x; j < sid_count; j += blockDim.x) sids[j] = 0;
+    }
+    const float* s = src + (long long)(row.tap & 0xfff) * win_f + (long long)(row.tap >> 12) * he;
+    float* d = dst + (long long)i * he;
+    for (int j = threadIdx.x; j < he; j += blockDim.x) d[j] = s[j];
+}
+#endif
+
 // ---- full-attention prefill: per (head), loop the chunk's query positions;
 // q-norm + rope per position, two-pass softmax over t' <= pos (cache layout as
 // decode, ascending t). Output row layout = decode's attn [pos][head][hd].

@@ -160,6 +160,23 @@ For a second comparison, add `--sampled --cells 1x4096 1x16384 1x32768` to both 
 
 In a December 13 test, skipping the initial sampler and penalty staging before DFlash2 verification preserved the 4K trace but changed the 16K trace at output token 292 on two runs. The two modified runs reached 19.51 and 19.63 output tok/s versus 20.78 on the isolated original run. Both original 16K traces agreed. The experiment stopped at the mismatch and the original staging remains in use. The cause of the divergence is unresolved.
 
+### Batched draft-head updates
+
+When several requests share a plain decode step, the engine keeps the MTP head current so that a lane can resume speculation later. The Windows ARM64 FP4L path passes up to 16 rows of metadata directly to `xq_gather_prime_n1x`. The same kernel gathers the saved hidden states and writes token IDs, positions, slot/position pairs and slot IDs. This removes five separate host-to-device copies per eligible step. Single-lane decode is unchanged.
+
+The release PTX driver test compares the gather against the original GPU kernel and compares every metadata field against the host reference. It checks widths 2 through 16 with reordered slots, shared and separate tap windows, padding and output guards. With the server stopped, set `$ptx` to the release PTX directory and run
+
+```powershell
+./tests/n1x/driver_checks.cmd $ptx target/n1x-checks
+./target/n1x-checks/dense_keys.exe "$ptx/exl3_bench.ptx" "$ptx/gpu_batch.ptx" --bench-prime
+```
+
+On release PTX `cdf85e783d406290`, the median of three eight-lane measurements was 106.7 µs for the gather with five pageable host uploads and 15.1 µs for the fused launch. Each measurement used 31 timed pairs of 64 launches after warm-up, alternating order. CUDA events included submission gaps. This isolates the gather and staging work, which takes a small fraction of each decode step.
+
+In an eight-client 4K sampled replay run, 501 batched updates covered 3,919 lane updates. The first five-lane comparison matched all 5,440 bytes of draft-head cache. All 4,096 output IDs matched plain decoding and all eight thinking-mode answers and traces passed. Aggregate throughput including prefill was 57.98 tok/s versus 57.61 before the change. These single runs cannot resolve such a small difference reliably.
+
+For a burst of penalized sampled requests, adding `--spec-lanes-max 1 --prefill-interleave 1` to replay reduced serial rounds from 47 to 3. The last stream started in 20.90 seconds versus 23.11, and the longest gap was 1.41 seconds versus 1.50. All IDs matched at 59.31 aggregate tok/s. Plain decoding reached 60.37 on the same workload. This experiment changes both scheduling options. The Interactive defaults still allow speculative rounds at intermediate concurrency.
+
 ### Native Q8 sparse prefill attention
 
 The Windows ARM64 Q8 prefill path uses `xq_attn_sel_pq8_n1x` for eligible 256-dimensional heads with 12 query heads per KV head. It specializes the existing fused gather for Q8, stages ten selected positions per tile, uses the warp reduction result directly and writes aligned vectors. Each block unpacks keys and values, computes attention scores and updates online softmax and value accumulators. The indexer selects positions upstream. A separate reduction combines the four partial results per head. Other platforms and Q4K retain the generic gather. This change applies to prompt processing. The decode kernels are unchanged.

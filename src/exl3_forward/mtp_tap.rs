@@ -3,6 +3,15 @@
 
 use super::*;
 
+// Passed by value to xq_gather_prime_n1x. Each row holds token, position,
+// physical slot, and the packed tap index used by xq_gather_tap_rows.
+#[cfg(all(windows, target_arch = "aarch64"))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PrimeRows([[i32; 4]; 16]);
+#[cfg(all(windows, target_arch = "aarch64"))]
+unsafe impl cudarc::driver::DeviceRepr for PrimeRows {}
+
 impl FwdModel {
     /// WP03: element offset of `slot`'s taps window in sc.taps_keep ([w][vrows][hc*h]; vrows =
     /// MTP_MAX_K+1 unless the scratch holds the wide copy verify).
@@ -121,8 +130,14 @@ impl FwdModel {
         let he = hcn * self.cfg.hidden_size;
         let shared = a_flags().taps_shared;
         let win = sc.vrows * he;
-        let mut meta: Vec<i32> = Vec::with_capacity(m);
-        for &(slot, _b, p, tr) in lanes {
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        let mut inputs = PrimeRows([[0; 4]; 16]);
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        let fused = self.fxc.is_some() && m <= inputs.0.len() && m <= sc.slot_ids.len();
+        #[cfg(not(all(windows, target_arch = "aarch64")))]
+        let fused = false;
+        let mut meta = Vec::with_capacity(if fused { 0 } else { sc.toks.len() });
+        for (_i, &(slot, _b, p, tr)) in lanes.iter().enumerate() {
             anyhow::ensure!(tr != usize::MAX && tr < sc.vrows, "batched prime: tap_row {tr} out of range");
             anyhow::ensure!(p < self.max_pos, "batched prime: pos {p} past max_pos {}", self.max_pos);
             if !shared {
@@ -131,7 +146,23 @@ impl FwdModel {
                                 "batched prime: tap window OOB (slot {slot})");
             }
             // taps_shared windows alias slot 0 (tap_base's contract); the pack keeps the row.
-            meta.push(if shared { (tr as i32) << 12 } else { (slot as i32) | ((tr as i32) << 12) });
+            let tap = if shared { (tr as i32) << 12 } else { (slot as i32) | ((tr as i32) << 12) };
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            if fused {
+                inputs.0[_i] = [_b, p as i32, slot as i32, tap];
+                continue;
+            }
+            meta.push(tap);
+        }
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        if fused {
+            let width = sc.toks.len() as i32;
+            let sid_count = sc.slot_ids.len() as i32;
+            xqlaunch!(l, "xq_gather_prime_n1x", (m as u32, 1, 1), (256, 1, 1), 0,
+                      (&mut sc.resid, &sc.taps_keep, &mut sc.toks, &mut sc.pos, &mut sc.slots,
+                       &mut sc.slot_ids, inputs, win as i64, he as i32, m as i32, width, sid_count))?;
+            return self.head_reprime_launches_inner(&l, sc, head, m, lanes[0].0, lanes[0].2,
+                                                     Some(*sc.slots.device_ptr() as u64));
         }
         // ONE gather of all lanes' tap rows into the lane-major resid rows. meta rides
         // sc.toks stream-ordered (the gather consumes it before the token overwrite below).
