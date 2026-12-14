@@ -1,13 +1,18 @@
-"""Check single-client Rust source comprehension and multi-turn latency."""
+"""Check Rust source comprehension, multi-turn latency and optional decode overlap."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
 import json
 from pathlib import Path
 import re
+import threading
 import time
 import urllib.request
+
+
+ACTIVE_TOKENS = 1024
 
 
 def cancel_prefill(messages):
@@ -41,8 +46,8 @@ def cancel_prefill(messages):
         print(f"Cancelled after {match[1]} of {match[2]} rows", flush=True)
 
 
-def chat(messages):
-    payload = dict(model=model, temperature=0, seed=42, messages=messages, max_tokens=128,
+def chat(messages, ready=None):
+    payload = dict(model=model, temperature=0, seed=42, messages=messages, max_tokens=ACTIVE_TOKENS if ready else 128,
                    stream=True, stream_options={"include_usage": True},
                    chat_template_kwargs={"enable_thinking": False})
     req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(payload).encode(),
@@ -50,6 +55,7 @@ def chat(messages):
     first = usage = rid = finish = None
     done = False
     text = []
+    events = []
     start = time.monotonic()
     with urllib.request.urlopen(req, timeout=600) as response:
         for line in response:
@@ -66,10 +72,13 @@ def chat(messages):
                 finish = choice.get("finish_reason") or finish
                 content = choice.get("delta", {}).get("content")
                 if content:
-                    first = first or time.monotonic()
+                    events.append(time.monotonic())
+                    first = first or events[-1]
+                    if ready is not None:
+                        ready.set()
                     text.append(content)
     wall = time.monotonic() - start
-    if not done or not first or not usage or finish != "stop":
+    if not done or not first or not usage or finish != ("length" if ready else "stop"):
         raise RuntimeError(f"Incomplete coding answer {rid}, {finish}, {usage}")
     with args.token_log.open(encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -77,11 +86,34 @@ def chat(messages):
             if m and m[1] == rid:
                 ids = [int(t) for t in m[3].split(",")]
                 if len(ids) == int(m[2]) == usage["completion_tokens"]:
-                    return dict(text="".join(text), tokens=ids, prompt=usage["prompt_tokens"],
+                    return dict(text="".join(text), tokens=ids, prompt=usage["prompt_tokens"], events=events,
                                 cached=usage["prompt_tokens_details"]["cached_tokens"],
                                 first_s=first-start, wall_s=wall,
                                 messages_sha256=hashlib.sha256(json.dumps(messages).encode()).hexdigest())
     raise RuntimeError(f"Missing or incomplete token trace {rid}")
+
+
+def overlap(messages):
+    ready = threading.Event()
+    background = [dict(role="user", content="Print every integer from 1 through 1000 in order, "
+                       "one integer per line. Do not skip numbers or include commentary.")]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(chat, background, ready)
+        if not ready.wait(90):
+            raise RuntimeError("Active decode failed to start")
+        start = time.monotonic()
+        row = chat(messages)
+        active = future.result()
+    events = active.pop("events")
+    end = row["events"][0]
+    if len(active["tokens"]) != ACTIVE_TOKENS or active["cached"] or events[-1] <= end:
+        raise RuntimeError(f"Expected a cold {ACTIVE_TOKENS}-token decode spanning the joining prefill")
+    active["overlap_events"] = sum(start <= t < end for t in events)
+    active["max_gap_s"] = max(b-a for a, b in zip(events, events[1:]) if b >= start and a < end)
+    print(f"During prefill, {active['overlap_events']} content events, "
+          f"longest overlapping gap {active['max_gap_s']:.3f}s", flush=True)
+    row["active"] = active
+    return row
 
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -94,6 +126,8 @@ parser.add_argument("--cancel-first", action="store_true",
                          "server with --n1x-ple-ahead --log-level debug and a reference.")
 parser.add_argument("--expect-reuse", action="store_true",
                     help="Require a cold first turn and reuse through the prior prompt's penultimate token")
+parser.add_argument("--during-decode", action="store_true",
+                    help=f"Start the coding prompt while another client streams {ACTIVE_TOKENS} tokens")
 parser.add_argument("--long-source", action="store_true",
                     help="Include surrounding serving modules between the three source files")
 parser.add_argument("--source-dir", type=Path, help="fixed copy of src/exl3_serve for cross-revision runs")
@@ -132,14 +166,19 @@ for i, (question, expected) in enumerate(questions):
                                "same source snapshot and check --long-source on both runs.")
         if args.cancel_first:
             cancel_prefill([dict(role="user", content="Review these Rust modules for correctness.\n" + context)])
-    row = chat(messages)
+    row = overlap(messages) if args.during_decode and i == 0 else chat(messages)
+    row.pop("events")
     try:
         answer = json.loads(row["text"])
         row["correct"] = answer == expected and all(type(n) is int for n in answer)
     except json.JSONDecodeError:
         row["correct"] = False
     if baseline is not None:
-        row["matches"] = all(row[k] == baseline[i][k] for k in ("messages_sha256", "tokens", "text", "prompt"))
+        fields = ("messages_sha256", "tokens", "text", "prompt")
+        row["matches"] = all(row[k] == baseline[i][k] for k in fields)
+        if "active" in row or "active" in baseline[i]:
+            row["matches"] &= ("active" in row and "active" in baseline[i]
+                               and all(row["active"][k] == baseline[i]["active"][k] for k in fields))
     results.append(row)
     args.output.write_text(json.dumps(results, indent=2))
     print(f"Turn {i+1} cached {row['cached']}/{row['prompt']}, first {row['first_s']:.3f}s, "

@@ -365,7 +365,10 @@ impl Exl3Scheduler {
             if target_ms > 0 && end < n {
                 self.model.ple_warm_ahead(prompt, end, (end + width).min(n));
             } else if let Some(&next_end) = grid.get(gi) {
-                if n_dec != 0 || queue.is_some() || self.paused_pf.is_some()
+                // The gather belongs to this range and uses immutable table
+                // data. Existing lanes can decode while it prepares the next
+                // fixed chunk. Keep advisory warmup for nested admissions.
+                if queue.is_some() || self.paused_pf.is_some()
                     || !self.model.plan_ple_ahead(&mut ahead, psc, prompt, end, next_end) {
                     self.model.ple_warm_ahead(prompt, end, next_end);
                 }

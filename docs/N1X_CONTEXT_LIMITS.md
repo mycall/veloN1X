@@ -1058,7 +1058,7 @@ quality equivalence for the alternate arithmetic.
 
 ### Prepare SSD embeddings while the current chunk runs
 
-For a single coding client on Windows ARM64 with FP4-Local weights and SSD
+For coding clients on Windows ARM64 with FP4-Local weights and SSD
 PLE storage, add `--n1x-ple-ahead`. For example, the tested setup used
 
 ```powershell
@@ -1073,8 +1073,9 @@ the entire predicted sequence of three-token histories with the actual
 one before copying into the pinned staging buffer. A mismatch, read
 failure or unavailable worker falls back to the synchronous gather.
 The live slot history advances only on the serving path. An already
-started read can finish after cancellation. Active decodes, between-chunk
-admission, adaptive grids and tensor parallelism keep the page warmup path.
+started read can finish after cancellation. Fixed chunks can use preparation
+while another lane decodes. Between-chunk admission, adaptive grids and
+tensor parallelism keep the page warmup path.
 
 For the pinned 74,758-token Rust request, stream time attributed to PLE
 fell from 22.07 to 1.91 seconds. This measures the wait exposed to the
@@ -1133,3 +1134,72 @@ The eight-client results also matched the prior plain reference.
 These are single runs with thermal pacing. A 4K request fits in one
 4,096-row chunk and has no next chunk to prepare. The eight-client
 difference cannot be attributed to embedding preparation.
+
+### Comparing the December 8 short coding workload
+
+`scripts/bench_n1x_short.ps1` preserves the archived Rust LRU prompt and
+greedy non-streaming request settings. Start with a fresh server. The
+default sequence submits one wave each at 1, 2, 4 and 8 clients. Rates
+divide actual completion tokens by wave wall time, including queueing
+and prefill. The 96-token cap is a throughput check and usually truncates
+the requested implementation. It does not measure coding accuracy.
+
+The December 14 rerun used the original PowerShell script and a release
+built from `0d701e3` with the interleaved PLE change. PLE preparation was
+off. Each client sent 712 tokens and generated 96. The historical Coding
+configuration used 1,024-row prefill and prefix cache off. Interactive
+used 4,096-row prefill, prefix cache on and k=3 replay.
+
+| Release and settings | 1 client | 2 clients | 4 clients | 8 clients |
+|---|---:|---:|---:|---:|
+| Dec 8 Coding | 18.69 | 44.96 | 48.44 | 70.52 |
+| Dec 14 Coding | 29.37 | 63.26 | 58.33 | 75.84 |
+| Dec 14 Interactive | 30.23 | 61.33 | 58.78 | 81.01 |
+
+The first eight-client wave generated 768 tokens in 10.89, 10.13 and
+9.48 seconds respectively. Repeating it twice on Dec 14 yielded 80.35
+and 81.11 tok/s with Coding. Interactive reached 148.73 and 146.99 tok/s
+on the repeats, with 11,376 cached tokens across 16 repeated requests.
+Keep these warm runs separate from the first wave.
+
+The 58.86 tok/s result above used eight different 4K requests, streamed
+sampled output with thinking enabled and 512 tokens per client. The wave
+generated 4,096 tokens in 69.59 seconds. First content arrived between
+2.34 and 22.49 seconds across clients. Prefill and decode overlapped.
+
+A separate size check used one Interactive server with prefix caching off
+and replay enabled. Run the default sequence followed by
+`-Waves 8 -Rows 239` and then `-Waves 8 -Rows 239 -OutputTokens 512`.
+All requests were greedy with thinking disabled and zero cached tokens.
+The server logged thermal pacing during this series.
+
+| Input per client | Output per client | Eight-client wall (s) | Aggregate output tok/s |
+|---:|---:|---:|---:|
+| 712 | 96 | 9.37 | 81.98 |
+| 4,095 | 96 | 27.65 | 27.77 |
+| 4,095 | 512 | 65.18 | 62.84 |
+
+Longer replies spread the initial prompt cost over more output tokens.
+The fixed 4K sampled benchmark uses different content and sampling settings.
+
+### Preparing SSD embeddings while another client streams
+
+Run `scripts/bench_n1x_coding.py --during-decode --long-source --expect-reuse`
+with a pinned source directory, token log and output as above. Start on a
+fresh Interactive server with replay and token dumps. Repeat on a fresh
+server with `--n1x-ple-ahead` and pass the first run's JSON as `--reference`.
+The first client streams 1,024 greedy tokens. Its first content triggers
+the 74,758-token Rust request. The benchmark requires the first stream to
+remain active through the second client's first content.
+
+| Preparation | Rust first content (s) | Longest overlapping stream gap (s) | First client wall (s) |
+|---|---:|---:|---:|
+| Off | 72.466 | 3.189 | 79.474 |
+| On | 53.404 | 2.437 | 60.448 |
+
+Both runs used 37 prefill chunks with 2,048-row cap and two scheduler steps
+between chunks. The sum of chunk times from `--sched-trace` fell from
+64.45 to 45.39 seconds. Both runs logged thermal pacing. All 1,024 active
+stream IDs matched, as did the three graded Rust answers and token traces.
+The first stream used a predictable sequence of integers, so these timings
+do not establish the same gain for two simultaneous coding agents.
