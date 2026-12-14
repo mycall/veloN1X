@@ -323,9 +323,13 @@ impl Exl3Scheduler {
         } else {
             crate::exl3_forward::plan_grid(from, n, c, realign, tail, cap, absorb, aligned)
         };
-        // Only reshape a plain fixed grid when short-request admission is
-        // enabled. Leave active decodes and all checkpoint boundaries alone.
-        if queue.is_some() && n_dec == 0 && from == 0 && !aligned && !realign
+        // The first SSD gather cannot overlap a preceding sweep. Give active
+        // decodes an earlier turn, then resume the original grid. Preserve
+        // checkpoint boundaries and the separate short-admission policy.
+        let cold_join = n_dec > 0 && self.interleave > 0 && tx.is_some()
+            && queue.is_none() && self.paused_pf.is_none() && target_ms == 0
+            && self.psc.as_ref().is_some_and(|psc| self.model.can_prepare_ple(psc));
+        if (cold_join || (queue.is_some() && n_dec == 0)) && from == 0 && !aligned && !realign
             && tail.is_none() && sys_split.is_none() {
             slice::balance_opening(&mut grid, c);
         }

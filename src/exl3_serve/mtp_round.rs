@@ -65,9 +65,9 @@ impl Exl3Scheduler {
         let k = self.mtp_k;
         let af = crate::exl3_forward::a_flags();
         let head = self.model.mtp.as_ref().unwrap();
-        let (b, p, tap_row, rows, pen, remaining, think_room, lane_cost) = {
+        let (b, p, tap_row, pen, remaining, think_room, lane_cost) = {
             let lane = self.lanes[s].as_ref().unwrap();
-            (lane.last_tok as i32, lane.pos, lane.mtp.unwrap(), lane.samp_rows(k + 1), lane.pen,
+            (lane.last_tok as i32, lane.pos, lane.mtp.unwrap(), lane.pen,
              lane.max_new.saturating_sub(lane.generated), lane.think_room(),
              if lane.ema_tok > 0.0 { lane.ema_ms / lane.ema_tok } else { 0.0 })
         };
@@ -153,24 +153,6 @@ sparse switch (depth {k_eff} -> {kd}; --qsa-row-regime 0 = rounds may straddle i
         // WIDEVERIFY1: a copy round stages the match rule (None) — a copied draft has no draft law.
         let rq = if plain_step || copy_prop.is_some() { None } else { self.rq_stage(s) };
         let rq_ratio = rq.map_or(false, |r| r.mode == 2);
-        // FLASHNEXT-DF2-B 2026-10-23: the greedy-lane divert to pack MTP that lived here
-        // (interim for ISSUES work[112]: a graphed greedy DF2 draft overflowed the band
-        // kernel's dynamic smem on replay) is GONE — the real fix sizes the smem to the
-        // window bound (dflash2::band_smem); greedy lanes take the DF2 round like every other.
-        if let Some(cp) = copy_prop.as_ref() {
-            // WIDEVERIFY1: sampler AND penalty rows at the copy round's own verify width (the DF2 arm's
-            // pattern): row j's draw depends on (seed, ctr + j) only, so a narrower staging changes no row.
-            let rows_c = self.lanes[s].as_ref().unwrap().samp_rows(cp.tokens.len() + 1);
-            self.model.set_spec_sampling(&mut self.sc, &rows_c, None)?;
-            self.model.set_penalties(&mut self.sc, &vec![pen; cp.tokens.len() + 1])?;
-        } else {
-        self.model.set_spec_sampling(&mut self.sc, if plain_step { &rows[..1] } else { &rows }, rq)?;
-        // WP15: the same penalty params on every row of the round (and the draft mirror's row 0).
-        self.model.set_penalties(&mut self.sc, &vec![pen; if plain_step { 1 } else { k + 1 }])?;
-        }
-        let t0 = std::time::Instant::now();
-        let g0 = self.model.graph_count(); // WP23: a round that captures a graph is not cost-fit
-        let mut df2_served = false;
         // EXL27D-reanchor (hoisted): a second request on the same server may start at a
         // position BEHIND the DF2 ring's frontier (its prefill came from the PREFIX
         // CACHE, so df2_prime_window never ran; df2_reprime only ADVANCES). Left alone,
@@ -194,6 +176,22 @@ sparse switch (depth {k_eff} -> {kd}; --qsa-row-regime 0 = rounds may straddle i
             if let Some(r) = self.df2.as_mut() { r.rewind(p - 1); }
             df2_count_reanchor();
         }
+        // Resolve the ring after reanchoring. A fresh DF2 round stages its
+        // own clamped rows below. Avoid the extra full MTP sampler upload.
+        let df2_ready = use_df2_ring && self.df2.as_ref().is_some_and(|r| r.nprev() + 1 == p);
+        if let Some(cp) = copy_prop.as_ref() {
+            let rows_c = self.lanes[s].as_ref().unwrap().samp_rows(cp.tokens.len() + 1);
+            self.model.set_spec_sampling(&mut self.sc, &rows_c, None)?;
+            self.model.set_penalties(&mut self.sc, &vec![pen; cp.tokens.len() + 1])?;
+        } else if plain_step || !df2_ready {
+            let width = if plain_step { 1 } else { k + 1 };
+            let rows = self.lanes[s].as_ref().unwrap().samp_rows(width);
+            self.model.set_spec_sampling(&mut self.sc, &rows, rq)?;
+            self.model.set_penalties(&mut self.sc, &vec![pen; width])?;
+        }
+        let t0 = std::time::Instant::now();
+        let g0 = self.model.graph_count(); // WP23: a round that captures a graph is not cost-fit
+        let mut df2_served = false;
         let (out, plain_ms, confs) = if plain_step {
             // plain round: consume b at p like a plain decode step. WP03: no draft pass runs, so
             // first write the head's row p KV-only (tap that predicted b, b), and after the step
@@ -240,7 +238,7 @@ sparse switch (depth {k_eff} -> {kd}; --qsa-row-regime 0 = rounds may straddle i
                 }
             }
             (self.model.copy_round(&mut self.sc, head, s, b, p, tap_row, drafts, t0)?, 0.0, Vec::new())
-        } else if use_df2_ring && self.df2.as_ref().is_some_and(|r| r.nprev() + 1 == p) {
+        } else if df2_ready {
             // ISSUES[94] DF2 (Fix1, 2026-10-16): the DFlash2 chain round owns the solo
             // speculative step whenever it is armed and its ring is fresh — INCLUDING under
             // `draft_conf > 0`: the WP23 adaptive draft-stop is pack-MTP-head machinery (it
@@ -255,26 +253,18 @@ sparse switch (depth {k_eff} -> {kd}; --qsa-row-regime 0 = rounds may straddle i
             // window, the QSA dense/sparse switch: a round never straddles it) caps --df2-k like it caps the MTP depth.
             // k_eff >= 1 here (k_eff == 0 is a plain step).
             let k_df2 = self.df2_k.min(crate::exl3_forward::MTP_MAX_K).min(k_eff);
-            // EXL27D-RQ (item 1): a sampled lane re-stages its sampler rows at the DF2
-            // verify width (k_df2+1; the shared staging above sized the MTP depth k_eff —
-            // a mismatch would stage fewer ratio rows than the verify judges) and drafts
-            // through the sampled selector walk. sel_seeds = rng(seed, DF2_SEL, j) per
-            // position — the trunk lane's exact convention (batch.rs df2_lane_step_sample_rq);
-            // tau = the staged draft temperature (--draft-temperature or the request's).
-            let rq2 = if rq_ratio { self.rq_stage(s) } else { None };
-            // ISSUES 127: sampler AND penalty rows at the DF2 verify width for greedy lanes too (they were staged at the
-            // MTP depth k+1 above, so a wider DF2 verify judged its extra rows with stale rows).
+            // Both greedy and sampled rounds need exactly k_df2 + 1 rows.
             let (rows_df2, seed) = {
                 let l = self.lanes[s].as_ref().unwrap();
                 (l.samp_rows(k_df2 + 1), l.seed)
             };
-            self.model.set_spec_sampling(&mut self.sc, &rows_df2, if rq_ratio { rq2 } else { rq })?;
+            self.model.set_spec_sampling(&mut self.sc, &rows_df2, rq)?;
             self.model.set_penalties(&mut self.sc, &vec![pen; k_df2 + 1])?;
             if rq_ratio {
                 let seeds: Vec<u32> = (0..crate::dflash2::levels())
                     .map(|j| crate::batch::rng_u32(seed, crate::batch::RNG_DOM_DF2_SEL, j))
                     .collect();
-                let tau = rq2.map(|r| r.tau).unwrap_or(1.0);
+                let tau = rq.map(|r| r.tau).unwrap_or(1.0);
                 // FLASHNEXT-DF2-117 (ISSUES 117): ONE sampled draft per round on every rank. Only
                 // the head (or a single box) runs the selector walk; under TP the head ships its
                 // tokens + candidate table to every node and the nodes adopt them instead of

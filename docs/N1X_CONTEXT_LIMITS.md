@@ -1203,3 +1203,46 @@ between chunks. The sum of chunk times from `--sched-trace` fell from
 stream IDs matched, as did the three graded Rust answers and token traces.
 The first stream used a predictable sequence of integers, so these timings
 do not establish the same gain for two simultaneous coding agents.
+
+### Reducing the first pause during a long prefill
+
+With `--n1x-ple-ahead`, the first chunk still has to gather its own SSD
+embeddings. In the preceding test that chunk took 2.057 s, followed by
+1.182 and 1.165 s. For a cold prompt joining an active decode, split the
+first full chunk in two when at least three chunks are planned and the
+chunk width is at least 2,048. Resume the original grid at the second
+boundary. This leaves solo prefill, resumed prefixes, checkpoint grids,
+adaptive slicing and tensor parallelism unchanged.
+
+The same pinned Rust workload and integer stream gave these results with
+SSD preparation enabled. The 1,024-row trial set `--prefill-chunk 1024`
+and `--prefill-interleave 1` to keep roughly the same number of decode
+steps. The other runs used the Interactive profile with two steps.
+
+| Rows per chunk | Rust first content (s) | Longest overlapping gap (s) | First client wall (s) |
+|---|---:|---:|---:|
+| 2,048 throughout | 53.404 | 2.437 | 60.448 |
+| 1,024 throughout | 62.188 | 1.553 | 69.272 |
+| 1,024 twice, then 2,048 | 53.377 | 1.548 | 60.308 |
+| Same split, repeat | 54.996 | 1.592 | 61.742 |
+
+Both split runs matched the 1,024 active token IDs and the three graded
+Rust outputs token for token. Each logged thermal pacing. A separate
+solo run started answering in 44.183 s and reused 74,757 and 74,825 rows
+on follow-ups (0.399 and 0.465 s to first content).
+
+### Reading the client rates
+
+Both Python benchmarks report per-client effective prefill as uncached
+input tokens divided by time to first streamed content. Queueing, other
+clients' work and first-token generation count toward that time. For
+example, the two split runs above delivered 1,401 and 1,359 input tok/s.
+For a scheduler-only measurement, dividing 74,757 rows by the summed
+prefill chunk times (45.274 and 46.822 s) gives 1,651 and 1,597 rows/s.
+
+Decode uses output tokens after the first divided by the interval between
+first and last content. Use the fixed 512-token workload for comparisons.
+Short answers can arrive in bursts, and a single burst has no measurable
+decode rate. End-to-end output throughput includes the entire request or
+wave. The 58.86 tok/s eight-client run above had individual decode rates
+of 8.00 to 10.86 tok/s. Clients started streaming at different times.

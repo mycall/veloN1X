@@ -10,11 +10,15 @@ pub(super) mod ahead;
 mod row_reuse;
 
 impl FwdModel {
+    pub(crate) fn can_prepare_ple(&self, psc: &PrefillScratch) -> bool {
+        cfg!(all(windows, target_arch = "aarch64")) && self.tp.is_none()
+            && crate::opts::var(crate::opt!("n1x-ple-ahead")).is_ok()
+            && self.ple.as_ref().is_some_and(|p| p.fx.is_some() && p.ram.get().is_none())
+            && wp05_on("par") && psc.wp05.is_some()
+    }
+
     pub(crate) fn plan_ple_ahead(&self, ahead: &mut PleAhead, psc: &PrefillScratch, prompt: &[u32], from: usize, to: usize) -> bool {
-        if !cfg!(all(windows, target_arch = "aarch64")) || self.tp.is_some()
-            || crate::opts::var(crate::opt!("n1x-ple-ahead")).is_err()
-            || !self.ple.as_ref().is_some_and(|p| p.fx.is_some() && p.ram.get().is_none())
-            || !wp05_on("par") || psc.wp05.is_none() || from < 2 || to <= from || to > prompt.len()
+        if !self.can_prepare_ple(psc) || from < 2 || to <= from || to > prompt.len()
             || to - from > psc.c {
             return false;
         }

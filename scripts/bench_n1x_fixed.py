@@ -1,4 +1,8 @@
-"""Cold, fixed-length N1X workloads based on n1x-ai's SpeedMatrix protocol."""
+"""Cold, fixed-length N1X workloads based on n1x-ai's SpeedMatrix protocol.
+
+Effective prefill includes queueing and the first output. Decode measures
+the remaining 511 tokens between first and last streamed content.
+"""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -79,7 +83,8 @@ def stream(item):
             or usage["prompt_tokens_details"]["cached_tokens"] != 0):
         raise RuntimeError(f"Invalid fixed-length stream {rid}, {finish}, {usage}")
     return dict(id=rid, prompt_tokens=count, first_s=first-start, max_gap_s=gap, wall_s=end-start,
-                decode_tps=511/(last-first), text_sha256=digest.hexdigest(),
+                effective_prefill_tps=count/(first-start), decode_tps=511/(last-first),
+                text_sha256=digest.hexdigest(),
                 prompt_sha256=hashlib.sha256(json.dumps(payload["messages"]).encode()).hexdigest())
 
 
@@ -141,7 +146,8 @@ for rep in range(1, args.repetitions + 1):
                         if any(a[k] != b[k] for k in ("prompt_sha256", "text_sha256", "ids_sha256"))]
             results[name]["mismatches"] = mismatch
         args.output.write_text(json.dumps(results, indent=2))
-        print(f"{name} aggregate {rate:.2f} tok/s, last first content {max(c['first_s'] for c in clients):.3f}s, "
-              f"decode {[round(c['decode_tps'], 2) for c in clients]}", flush=True)
+        print(f"{name} aggregate end-to-end {rate:.2f} tok/s, last first content {max(c['first_s'] for c in clients):.3f}s, "
+              f"per-client effective prefill {[round(c['effective_prefill_tps'], 1) for c in clients]} tok/s, "
+              f"decode {[round(c['decode_tps'], 2) for c in clients]} tok/s", flush=True)
         if args.reference and mismatch:
             raise RuntimeError(f"{name} prompt or generated token mismatch on lanes {mismatch}")

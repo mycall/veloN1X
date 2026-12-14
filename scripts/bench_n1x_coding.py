@@ -86,8 +86,15 @@ def chat(messages, ready=None):
             if m and m[1] == rid:
                 ids = [int(t) for t in m[3].split(",")]
                 if len(ids) == int(m[2]) == usage["completion_tokens"]:
+                    # Client rates include queueing before first content. A
+                    # single streamed burst has no measurable decode interval.
+                    cached = usage["prompt_tokens_details"]["cached_tokens"]
+                    fresh = usage["prompt_tokens"] - cached
+                    span = events[-1] - first
                     return dict(text="".join(text), tokens=ids, prompt=usage["prompt_tokens"], events=events,
-                                cached=usage["prompt_tokens_details"]["cached_tokens"],
+                                cached=cached, effective_prefill_tps=fresh/(first-start),
+                                decode_tps=(len(ids)-1)/span if span > 0 and len(ids) > 1 else None,
+                                end_to_end_tps=len(ids)/wall,
                                 first_s=first-start, wall_s=wall,
                                 messages_sha256=hashlib.sha256(json.dumps(messages).encode()).hexdigest())
     raise RuntimeError(f"Missing or incomplete token trace {rid}")
@@ -181,8 +188,10 @@ for i, (question, expected) in enumerate(questions):
                                and all(row["active"][k] == baseline[i]["active"][k] for k in fields))
     results.append(row)
     args.output.write_text(json.dumps(results, indent=2))
+    decode = "n/a" if row["decode_tps"] is None else f"{row['decode_tps']:.2f} tok/s"
     print(f"Turn {i+1} cached {row['cached']}/{row['prompt']}, first {row['first_s']:.3f}s, "
-          f"wall {row['wall_s']:.3f}s, answer {row['text']!r}", flush=True)
+          f"wall {row['wall_s']:.3f}s, effective prefill {row['effective_prefill_tps']:.1f} tok/s, "
+          f"decode {decode}, end-to-end {row['end_to_end_tps']:.2f} tok/s, answer {row['text']!r}", flush=True)
     if args.expect_reuse and i > 0:
         # The prompt-end snapshot leaves one token for the next forward pass.
         minimum = results[i-1]["prompt"] - 1

@@ -409,7 +409,9 @@
         assert_eq!(s.matches(["self.step_mtp_ex(s, false, Some(", "batch))?;"].concat().as_str()).count(), 1);
         assert!(s.contains("let copy_ok = solo || busy_copy.is_some();"));
         assert!(s.contains("let use_df2_ring = solo && !self.in_prefill && !self.lanes[s].as_ref().unwrap().skip_df2;"));
-        assert!(s.contains("} else if use_df2_ring && self.df2.as_ref().is_some_and(|r| r.nprev() + 1 == p) {"), "DF2 keeps solo");
+        assert!(s.contains("let df2_ready = use_df2_ring && self.df2.as_ref().is_some_and(|r| r.nprev() + 1 == p);"), "DF2 keeps solo");
+        assert!(s.contains("} else if plain_step || !df2_ready {"), "ready DF2 rounds skip MTP staging");
+        assert!(s.contains("} else if df2_ready {"), "dispatch uses the same ring decision");
         let b = &s[s.find(["fn cl_", "batch_rate(&self"].concat().as_str()).unwrap()..];
         let b = &b[..b.find("\n    }\n").unwrap()];
         assert!(!b.contains("ema_wall") && !b.contains("Instant"), "the price reads only replicated inputs");
