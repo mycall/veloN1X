@@ -3,6 +3,26 @@
 
 use super::*;
 
+/// Match verification draws for every candidate, but only the prefix through
+/// the first mismatch can affect the result. Replay indexes those draws by
+/// output position. The original match and ratio modes reserve the full width.
+pub(super) fn next_sample_counter(ctr: u32, replay: bool, emitted: usize, reserved: usize) -> u32 {
+    debug_assert!(emitted <= reserved);
+    ctr.wrapping_add(if replay { emitted } else { reserved } as u32)
+}
+
+#[test]
+fn replay_tracks_plain_draws_across_rejections_and_wraparound() {
+    let (mut replay, mut legacy) = (u32::MAX - 2, u32::MAX - 2);
+    // Partial verification, plain control, wide copy, full acceptance.
+    for (emitted, reserved) in [(2, 11), (1, 1), (3, 16), (4, 4)] {
+        replay = next_sample_counter(replay, true, emitted, reserved);
+        legacy = next_sample_counter(legacy, false, emitted, reserved);
+    }
+    assert_eq!(replay, 7);
+    assert_eq!(legacy, 29);
+}
+
 /// Log-softmax of one f16 logits row: the natural-log probability of `tok` and the `n`
 /// most likely tokens (logprob descending, ties by id ascending; only finite logits — a token a
 /// mask removed has probability 0 and is never listed). None when `tok` is outside the row or

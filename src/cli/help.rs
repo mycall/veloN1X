@@ -114,12 +114,11 @@ pub(crate) fn print_help() {
     println!("    --loop-window <N> / --loop-min-reps <R>   Loop detector window and min repeats  [300 / 3]");
     println!("    --cpu-affinity <auto|off>  EXL3: pin the scheduler + HTTP threads to the big cores (detected");
     println!("                               from sysfs cpu_capacity, as the reference implementation's taskset)        [auto]");
-    println!("    --spec-sampling <match|ratio>  EXL3: how SAMPLED requests verify MTP drafts. ratio (default)");
-    println!("                               drafts, a verify row accepts while its sample equals the draft;");
-    println!("                               ratio = real-q speculative sampling (drafts sampled from the");
-    println!("                               head's top-32, accept min(1, p/q), exact residual). Both are");
-    println!("                               distribution-exact; ratio changes seeded output bytes. Greedy");
-    println!("                               requests are unaffected                                  [match]");
+    println!("    --spec-sampling <ratio|match|replay>  EXL3 sampled verification                     [ratio]");
+    println!("                               ratio uses proposal probabilities and residual sampling.");
+    println!("                               match accepts drafts equal to the target sample.");
+    println!("                               replay uses match with one target draw per output token.");
+    println!("                               Greedy requests are unaffected.");
     println!("    --draft-temperature <T>    EXL3 ratio mode: the draft sampling temperature  [= request's T]");
     println!("    (temperature / top_p / top_k / seed are per-REQUEST only. Unsent: the pack's\n\
 \x20    generation_config.json triple (Qwen3.8 packs: 1.0 / 0.95 / 20; its non-thinking requests\n\

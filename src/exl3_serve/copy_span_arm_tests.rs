@@ -435,5 +435,5 @@
         assert!(s.contains("let cpv_on = cpv_st == crate::copy_prefill::State::On;"));
         assert!(s.contains("copy_arm.is_some(),\n                                              if tp_rank.is_some() { (tp_world as usize).max(2) } else { 1 }, df2.is_some());"));
         // the stretch consumes every sampler row it judged (rows past the first disagreement are never reused)
-        assert!(s.contains("lane.ctr = lane.ctr.wrapping_add((nn + 1) as u32);"));
+        assert!(include_str!("copy.rs").contains("lanes::next_sample_counter(lane.ctr, self.spec_replay, ro.emitted.len(), nn + 1)"));
     }

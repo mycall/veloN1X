@@ -422,6 +422,10 @@ pub(super) fn build_serve(args: &[String], model_dir: &str, tp: Option<crate::ex
                     "--penalty-range must be <= {}", crate::exl3_forward::PEN_RANGE_MAX);
     // WP24 (owner-consent class: seeded sampled bytes change; default match = today bit for bit).
     let (spec_ratio, draft_temp) = parse_spec_sampling(args)?;
+    let spec_replay = arg(args, "--spec-sampling").as_deref() == Some("replay");
+    if spec_replay {
+        crate::rprintln!("[exl3-serve] spec sampling replay uses one target sampler counter per emitted token");
+    }
     // Server-wide penalty defaults for requests that send none (the shared server flags; the
     // reference implementation's defaults 1.0 / 0 / 0 when absent). Same validity rules as a request's values.
     let dflt = |name: &str, d: f32| -> Result<f32> {
@@ -859,7 +863,7 @@ the free memory that matters is the 'after the boot' figure of the PLE line belo
         shared_scale: 1.0, shared_last: false, shared_streak: 0, shared_probe_ctr: 0, spec_win_tok: [0.0; 2], spec_win_ms: [0.0; 2], spec_win_n: [0; 2], spec_win_acc: [0; 2], spec_arm_rate: [0.0; 2], spec_arm_n: [0; 2], spec_arm_fold: [0; 2], spec_rate_n: vec![[(0.0, 0); 2]; SPEC_RATE_NMAX + 1], spec_rate_folds: vec![[0; 2]; SPEC_RATE_NMAX + 1], meter_settle: 0, meter_last_n: 0, probe_fold: [false; 2], spec_probe: None, spec_probe_ctr: 0, spec_est_pick: None, spec_margin: 0.0, spec_margin_n: 0, policy_logs: 0, ctrl_round: 0, ema_plain: 0.0, draft_conf, cal: DraftCal::new(),
         prefix_on, cache: (0..width).map(|_| None).collect(),
         wp16, wp16_xcheck,
-        loop_cfg, pen_range, spec_ratio, draft_temp, gate: None, tok: tok.clone(),
+        loop_cfg, pen_range, spec_ratio, spec_replay, draft_temp, gate: None, tok: tok.clone(),
         tp: tp_rank.map(|r| TpSync::new(r, tp_world as i32)),
         exit_on_fatal, fatal: None, inject_panic, steps: 0, last_resume: (0, 0), pf_done: Default::default(), pf_jobs: Vec::new(), vmm_wait: None, mrope_section, vis_seam: None, kv_pf: None, paused_pf: None, turn: turn_arm,
     };

@@ -134,6 +134,28 @@ python scripts/bench_n1x_fixed.py --port 9000 --token-log target/interactive.log
 
 ### Seeded speculative verification
 
+To use DFlash2 with target samples indexed by output position, run
+
+```powershell
+./scripts/run_n1x.ps1 -Profile Interactive -EngineArgs @('--spec-sampling','replay')
+```
+
+Replay accepts a draft only when it equals the target's sample. At the first rejection the target emits its own token, and the next round starts at the next output position. This keeps unused verification rows from shifting subsequent draws. The existing `match` mode advances past the entire reserved width. The default `ratio` mode uses proposal probabilities and residual sampling, so a given seed can select a different valid sequence. Greedy decoding requires no change.
+
+Using `bench_n1x_fixed.py --sampled --cells 1x4096 1x16384 1x32768` on fresh Interactive servers, compare replay against `-Model DotH -DisableMtp` with the same prompts and seed. With a three-token DFlash2 verification limit, all 1,536 generated IDs and streamed text matched plain decode. The run included 569 DFlash2 rounds and 54 copy rounds. All eight thinking-mode answer checks passed against the greedy reference.
+
+| Single-client prompt | Plain decode tok/s | Replay decode tok/s | Plain including prefill tok/s | Replay including prefill tok/s |
+|---|---:|---:|---:|---:|
+| 4K | 25.44 | 31.38 | 22.44 | 26.76 |
+| 16K | 26.54 | 37.07 | 18.38 | 22.43 |
+| 32K | 26.03 | 32.48 | 13.89 | 15.10 |
+
+With `--df2-k 2`, the same 1,536 IDs matched across 612 DFlash2 rounds and 62 copy rounds. The three rates including prefill were 26.66, 22.54 and 15.00 tok/s. Width three remains the Interactive setting.
+
+For eight simultaneous 4K requests with a presence penalty, all 4,096 sampled IDs matched. Plain decode reached 60.37 aggregate output tok/s and replay reached 57.61. The longest streaming gaps were 1.29 and 1.60 seconds respectively. The replay wave used only one DFlash2 round, since that draft model follows a single active lane. The eight-client result includes prefill and queueing.
+
+These single runs measure the same sampled output. They do not establish general accuracy or guarantee identical logits for every batch shape. The replay comparison used a single N1X. The older ratio path produced different token sequences in two runs of the same binary at all three lengths even with `--a-ctrl off --copy-span off`. Differences between seeded ratio runs alone cannot isolate a kernel regression.
+
 For a second comparison, add `--sampled --cells 1x4096 1x16384 1x32768` to both fixed benchmark commands and use separate output and reference filenames. Run each binary on a fresh server after the same coding warm-up. This mode requests seed 42, temperature 0.7, top-p 0.95, top-k 20 and a presence penalty of 0.1. Keep the speculative sampling policy identical across runs. Token hashes measure reproducibility. A changed stochastic sample needs separate evaluation for correctness.
 
 In a December 13 test, skipping the initial sampler and penalty staging before DFlash2 verification preserved the 4K trace but changed the 16K trace at output token 292 on two runs. The two modified runs reached 19.51 and 19.63 output tok/s versus 20.78 on the isolated original run. Both original 16K traces agreed. The experiment stopped at the mismatch and the original staging remains in use. The cause of the divergence is unresolved.

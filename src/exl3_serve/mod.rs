@@ -497,9 +497,11 @@ struct Exl3Scheduler {
     // WP15: penalty window (sustain = decay = this; the reference implementation's penalty_range 1024).
     pen_range: usize,
     // WP24: --spec-sampling ratio (real-q: sampled drafts, accept min(1, p/q'), exact residual)
-    // for sampled lanes; false = match (today). draft_temp = --draft-temperature (None = the
+    // for sampled lanes; false = match or replay. draft_temp = --draft-temperature (None = the
     // request's temperature).
     spec_ratio: bool,
+    // Match verification with sampler counters indexed by emitted token.
+    spec_replay: bool,
     draft_temp: Option<f32>,
     // WP24 gate (--probe-spec-sampling) round bookkeeping; None in the server.
     gate: Option<GateStats>,

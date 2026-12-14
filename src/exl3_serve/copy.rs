@@ -835,8 +835,8 @@ impl Exl3Scheduler {
             let lane = self.lanes[s].as_mut().unwrap();
             lane.last_wall = Some(std::time::Instant::now());
             lane.arms.push('S', ro.emitted.len());
-            // every sampler row of the stretch is consumed (rows past a were drawn and discarded: never reused)
-            lane.ctr = lane.ctr.wrapping_add((nn + 1) as u32);
+            // Replay discards draws past the mismatch along with the rejected suffix.
+            lane.ctr = lanes::next_sample_counter(lane.ctr, self.spec_replay, ro.emitted.len(), nn + 1);
             lane.gate_first = false;
             lane.st_rounds += 1;
             lane.st_drafted += nn;

@@ -593,7 +593,7 @@ fn tp_boot_agree(s: &mut Exl3Scheduler) -> Result<()> {
     let tune = crate::exl3_tune::status().map(|t| format!("{}|{:?}|{}|{}", t.state, t.table_sha8, t.decisions_s, t.decisions_d))
         .unwrap_or_default();
     let mut w: Vec<u32> = vec![s.width as u32, s.chunk as u32, s.mtp_k as u32, s.prefix_on as u32,
-                               s.pen_range as u32, s.spec_ratio as u32, s.model.max_pos() as u32,
+                               s.pen_range as u32, s.spec_ratio as u32, s.spec_replay as u32, s.model.max_pos() as u32,
                                s.model.mtp.is_some() as u32, crate::exl3_forward::mtp_disabled_by_opt() as u32];
     let dc = s.draft_conf.to_bits();
     w.extend([dc as u32, (dc >> 32) as u32, s.draft_temp.map_or(0, |t| t.to_bits())]);
@@ -830,9 +830,9 @@ pub fn run_tp_node_serve(args: &[String], model_dir: &str, ctx: crate::tp::TpCon
     sched.run_tp_mirror()
 }
 
-/// WP24: `--spec-sampling match|ratio` and `--draft-temperature <T>` (EXL3 serve, TP=1 — no
-/// TpConfig transport needed while EXL3 has no TP path). match (default) = today: drafts are the
-/// head's argmax, a sampled verify row accepts while its sample == the draft. ratio = real-q
+/// `--spec-sampling match|ratio|replay` and `--draft-temperature <T>` for EXL3 serving.
+/// Match and replay accept a draft when the target sample equals it. Replay advances
+/// target counters by the emitted prefix. The default, ratio, uses real-q
 /// speculative sampling for SAMPLED requests: each draft pass samples its draft from q' (the
 /// head's top-32 under --draft-temperature and the request's top-k / top-p), a verify row accepts
 /// it with probability min(1, p/q'), an exact residual on reject — distribution-exact vs plain
@@ -841,8 +841,8 @@ pub fn run_tp_node_serve(args: &[String], model_dir: &str, ctx: crate::tp::TpCon
 pub fn parse_spec_sampling(args: &[String]) -> Result<(bool, Option<f32>)> {
     let spec_ratio = match arg(args, "--spec-sampling") {
         None | Some("ratio") => true, // owner ruling 2026-09-27: ratio is the default (χ² gate PASS, +5.1% T=1 thinking)
-        Some("match") => false,
-        Some(v) => anyhow::bail!("--spec-sampling must be match or ratio (got '{v}')"),
+        Some("match" | "replay") => false,
+        Some(v) => anyhow::bail!("--spec-sampling must be match, replay or ratio (got '{v}')"),
     };
     let draft_temp: Option<f32> = match arg(args, "--draft-temperature") {
         None => None,
