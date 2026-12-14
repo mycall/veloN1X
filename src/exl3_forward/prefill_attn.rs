@@ -275,7 +275,10 @@ impl FwdModel {
                            nh_p, g2 as i64, split_hd))?;
             } else if pq8 {
                 if sel_tc_on() && pass == 0 { SEL_TC_FALLBACK_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
-                sel_tc_announce("xq_attn_sel_pq8");
+                let gather = if cfg!(all(windows, target_arch = "aarch64")) && self.kv_fmt == KV_Q8 {
+                    "xq_attn_sel_pq8_n1x"
+                } else { "xq_attn_sel_pq8" };
+                sel_tc_announce(gather);
                 let pq8x = pq8_xcheck() && !self.stream_capturing();
                 let (a0, a1) = (t0g * cfg.num_heads * QSA_SPLITS, (t0g + rows) * cfg.num_heads * QSA_SPLITS);
                 let split_hd = (split_len as i32) | ((cfg.head_dim as i32) << 16);
@@ -296,7 +299,7 @@ impl FwdModel {
                                           (buf, n as i64, 0xFFFFi32))?;
                             }
                         }
-                        xqlaunch!(l, "xq_attn_sel_pq8", ((rows * cfg.num_kv_heads * QSA_SPLITS) as u32, 1, 1), (128, 1, 1), 0,
+                        xqlaunch!(l, gather, ((rows * cfg.num_kv_heads * QSA_SPLITS) as u32, 1, 1), (128, 1, 1), 0,
                                   ((*psc.qsa_pm.device_ptr()) as u64 + (t0g * pmb) as u64,
                                    (*psc.qsa_pl.device_ptr()) as u64 + (t0g * pmb) as u64,
                                    (*psc.qsa_pacc.device_ptr()) as u64 + (t0g * pacb) as u64,

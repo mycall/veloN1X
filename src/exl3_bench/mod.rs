@@ -423,6 +423,8 @@ pub(crate) const MODULE_FNS: &[&str] = &[
     "xq_attn_sel_splitk4",
     // PQ8 item 3: 8-bit-cache prefill gather (bit-identical partials to splitk4)
     "xq_attn_sel_pq8",
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    "xq_attn_sel_pq8_n1x",
     // POSTURE1 --exl3-sel-tc: the prefill sparse gather on tensor cores (opt-in, not bitwise pq8)
     "xq_attn_sel_tc",
     "xq_attn_sel_tcu",

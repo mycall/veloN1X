@@ -67,9 +67,14 @@ CUfunction lookup(CUmodule module, const char* name) {
 }
 
 template<class... Args>
-void launch(CUfunction function, int blocks_x, int blocks_y, int threads, Args... arguments) {
+void enqueue(CUfunction function, int blocks_x, int blocks_y, int threads, Args... arguments) {
     void* parameters[] = {static_cast<void*>(&arguments)...};
     CUDA_CHECK(cuLaunchKernel(function, blocks_x, blocks_y, 1, threads, 1, 1, 0, nullptr, parameters, nullptr));
+}
+
+template<class... Args>
+void launch(CUfunction function, int blocks_x, int blocks_y, int threads, Args... arguments) {
+    enqueue(function, blocks_x, blocks_y, threads, arguments...);
     CUDA_CHECK(cuCtxSynchronize());
 }
 
@@ -223,6 +228,83 @@ void test_sparse_boundary(const Kernels& kernels) {
     }
 }
 
+// Four splits of 2,051 entries represent the normal Q8 path. Two splits
+// additionally exercise a second shared ID tile. Compare every FP32 partial.
+void test_q8_gather(CUmodule module, int splits, int positions = 8192, bool benchmark = false) {
+    constexpr int heads = 24, kv_heads = 2, hd = 256, slots = 2;
+    constexpr int selected = 2051, row_bytes = hd + 16;
+    const std::vector<int> counts{0, 1, 9, 10, 11, 512, 513, 528, 529, 1027, 2048, selected};
+    const int rows = benchmark ? 512 : int(counts.size());
+    std::vector<int> last(rows), ids(rows * selected, -1), slotpos(rows * 2);
+    std::vector<float> query(rows * heads * hd);
+    std::vector<uint8_t> kv(slots * 2 * kv_heads * positions * row_bytes);
+    for (int r = 0; r < rows; ++r) {
+        last[r] = benchmark ? 2047 + r % 4 : counts[r] - 1;
+        slotpos[r * 2] = r % slots;
+        slotpos[r * 2 + 1] = positions - rows + r;
+        for (int i = 0; i <= last[r]; ++i) {
+            if (!benchmark && r % 3 == 0 && i % 19 == 0) continue;
+            ids[r * selected + i] = benchmark
+                ? (i < 2048 ? (i / 4) * ((positions - rows) / 512) + i % 4 : positions - rows + r - (last[r] - i))
+                : i * 3 + r;
+        }
+    }
+    uint32_t state = 6701;
+    auto next = [&]() { state = 1664525u * state + 1013904223u; return state >> 24; };
+    for (float& x : query) x = (int(next()) - 128) / 128.f;
+    for (size_t i = 0; i < kv.size(); ++i) {
+        // Vary quantized codes and keep each little-endian half scale finite.
+        kv[i] = uint8_t(i % row_bytes >= hd && (i & 1) ? 0x30 + next() % 12 : next());
+    }
+    FixtureMemory mem;
+    const auto q = mem.upload(query), cache = mem.upload(kv), sel = mem.upload(ids);
+    const auto last_id = mem.upload(last), sp = mem.upload(slotpos);
+    // The selection width sets bit 31. Shift in u64 to preserve the upper cache descriptor.
+    const uint64_t geom = (uint64_t((3u << 28) | positions) << 32) | (uint64_t(selected) << 20) | splits;
+    const int shape = (hd << 16) | blocks_for(selected, splits);
+    const int partials = rows * heads * splits;
+    const int words = partials * (hd + 2);
+    const CUfunction kernels[] = {lookup(module, "xq_attn_sel_pq8"), lookup(module, "xq_attn_sel_pq8_n1x")};
+    const CUdeviceptr outputs[] = {mem.upload(std::vector<uint32_t>(words, 0x7fc00001u)),
+                                   mem.upload(std::vector<uint32_t>(words, 0x7fc00002u))};
+    auto gather = [&](int variant) {
+        const auto dst = outputs[variant];
+        enqueue(kernels[variant], rows * kv_heads * splits, 1, 128,
+                dst, dst + 4 * partials, dst + 8 * partials, q, cache, sel, last_id, sp,
+                heads | (kv_heads << 16), geom, shape);
+    };
+    gather(0);
+    gather(1);
+    CUDA_CHECK(cuCtxSynchronize());
+    expect_same("Q8 sparse gather", download<uint32_t>(outputs[0], words), download<uint32_t>(outputs[1], words));
+    if (!benchmark) return;
+
+    // Time only the two PTX entries, alternating the order to reduce clock bias.
+    CUevent start, stop;
+    CUDA_CHECK(cuEventCreate(&start, CU_EVENT_DEFAULT));
+    CUDA_CHECK(cuEventCreate(&stop, CU_EVENT_DEFAULT));
+    std::vector<float> samples[2];
+    constexpr int launches = 4;
+    for (int pair = 0; pair < 16; ++pair) {
+        for (int i = 0; i < 2; ++i) {
+            const int variant = (pair + i) % 2;
+            CUDA_CHECK(cuEventRecord(start, nullptr));
+            for (int j = 0; j < launches; ++j) gather(variant);
+            CUDA_CHECK(cuEventRecord(stop, nullptr));
+            CUDA_CHECK(cuEventSynchronize(stop));
+            float ms;
+            CUDA_CHECK(cuEventElapsedTime(&ms, start, stop));
+            if (pair > 0) samples[variant].push_back(ms / launches);
+        }
+    }
+    CUDA_CHECK(cuEventDestroy(start));
+    CUDA_CHECK(cuEventDestroy(stop));
+    for (auto& times : samples) std::sort(times.begin(), times.end());
+    const auto mid = samples[0].size() / 2;
+    std::printf("Q8 %d positions, %d rows, median ms: original %.4f, N1X %.4f\n",
+                positions, rows, samples[0][mid], samples[1][mid]);
+}
+
 uint64_t kernel_build_id(CUmodule module) {
     FixtureMemory memory;
     auto buffer = memory.upload(std::vector<uint64_t>{0});
@@ -232,8 +314,9 @@ uint64_t kernel_build_id(CUmodule module) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3) {
-        std::fprintf(stderr, "Usage: dense_keys.exe exl3_bench.ptx gpu_batch.ptx\n");
+    const bool benchmark = argc == 4 && std::strcmp(argv[3], "--bench-q8") == 0;
+    if (argc != 3 && !benchmark) {
+        std::fprintf(stderr, "Usage: dense_keys.exe exl3_bench.ptx gpu_batch.ptx [--bench-q8]\n");
         return 1;
     }
     CUDA_CHECK(cuInit(0));
@@ -257,6 +340,11 @@ int main(int argc, char** argv) {
                           lookup(gpu_batch, "qsa_score_pooled_b"), lookup(exl3, "xq_qsa_topk_asc")};
     test_fp16_patterns(kernels);
     test_sparse_boundary(kernels);
+    test_q8_gather(exl3, 4);
+    test_q8_gather(exl3, 2);
+    if (benchmark) {
+        for (int positions : {8192, 32768, 65536}) test_q8_gather(exl3, 4, positions, true);
+    }
     CUDA_CHECK(cuModuleUnload(exl3));
     CUDA_CHECK(cuModuleUnload(gpu_batch));
     CUDA_CHECK(cuDevicePrimaryCtxRelease(device));

@@ -740,9 +740,6 @@ extern "C" __global__ void xq_qu_synth_kv(float* __restrict__ kcvc, int mpf, int
 // hd must be 256 (lane owns 8 dims; host-checked). split_hd = split_len | hd << 16.
 #define XQ_PQ8_HPW 3
 #define XQ_PQ8_NW 4
-#define XQ_PQ8_TE 8
-#define XQ_PQ8_CH 1024
-#define XQ_PQ8_IPT ((XQ_PQ8_TE * 2 * 32) / (XQ_PQ8_NW * 32))   // raw items per thread per tile (4)
 // q8 dims d0..d0+7 as raw words: the 8 codes + the 32-group's f16 scale bits (d0 % 8 == 0).
 struct XqQ8Raw { uint2 u; unsigned short h; };
 __device__ __forceinline__ void xq_q8_raw(XqQ8Raw& r, const char* row, int hd, int d0) {
@@ -771,12 +768,17 @@ __device__ __forceinline__ void xq_q4k_deq8(float* o, const XqQ8Raw& r) {
     #pragma unroll
     for (int i = 0; i < 8; i++) o[i] = __fmaf_rn((float)((int)((r.u.x >> (4 * i)) & 0xF) - 8), sm, hs);
 }
-extern "C" __global__ void __launch_bounds__(XQ_PQ8_NW * 32, 4)
-xq_attn_sel_pq8(float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pacc,
+template<bool NativeQ8>
+__device__ __forceinline__ void
+xq_attn_sel_pq8_body(float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pacc,
                 const float* __restrict__ qstage, const float* __restrict__ kcvc, const int* __restrict__ sel,
                 const int* __restrict__ pos_sel, const int* __restrict__ slotpos,
                 int nh_packed, long long geom, int split_hd) {
-    XQ_PDL_ENTRY();
+    // N1X: stage ten K/V entries per tile and keep only the selected IDs
+    // needed by a typical 513-entry split. The outer loop handles longer lists.
+    constexpr int XQ_PQ8_TE = NativeQ8 ? 10 : 8;
+    constexpr int XQ_PQ8_CH = NativeQ8 ? 528 : 1024;
+    constexpr int XQ_PQ8_IPT = XQ_PQ8_TE * 2 / XQ_PQ8_NW;
     __shared__ __align__(16) float4 tile[XQ_PQ8_TE][2][64];   // [entry][K|V][lo 0..31 | hi 32..63]
     __shared__ int s_t[XQ_PQ8_CH];
     const int nh = nh_packed & 0xFFFF;
@@ -797,7 +799,7 @@ xq_attn_sel_pq8(float* __restrict__ pm, float* __restrict__ pl, float* __restric
     const int begin = sp * split_len;
     const int end = min((sp + 1) * split_len, nsel);
     const float rsq = rsqrtf((float)hd);
-    const bool is4 = kc.fmt == XQ_KV_Q4K;      // block-uniform: the packed 4-bit row (raw twin loaders)
+    const bool is4 = !NativeQ8 && kc.fmt == XQ_KV_Q4K;
     float qv[XQ_PQ8_HPW][8], acc[XQ_PQ8_HPW][8], mx[XQ_PQ8_HPW], lx[XQ_PQ8_HPW];
     #pragma unroll
     for (int g = 0; g < XQ_PQ8_HPW; g++) {
@@ -883,7 +885,8 @@ xq_attn_sel_pq8(float* __restrict__ pm, float* __restrict__ pl, float* __restric
                 }
                 #pragma unroll
                 for (int g = 0; g < XQ_PQ8_HPW; g++) {
-                    const float s = __fmul_rn(__shfl_sync(0xffffffffu, dot[g], 0), rsq);
+                    // The XOR butterfly above already leaves the full sum in every lane.
+                    const float s = __fmul_rn(NativeQ8 ? dot[g] : __shfl_sync(0xffffffffu, dot[g], 0), rsq);
                     const float m_new = fmaxf(mx[g], s);
                     const float scale_f = __expf(mx[g] - m_new);
                     const float wt = __expf(s - m_new);
@@ -903,8 +906,36 @@ xq_attn_sel_pq8(float* __restrict__ pm, float* __restrict__ pl, float* __restric
             pm[hg * nsplits + sp] = mx[g];
             pl[hg * nsplits + sp] = lx[g];
         }
-        #pragma unroll
-        for (int i = 0; i < 8; i++) pacc[(hg * nsplits + sp) * hd + lane * 8 + i] = acc[g][i];
+        float* dst = pacc + (hg * nsplits + sp) * hd + lane * 8;
+        if (NativeQ8) {
+            // The host checks hd == 256, so each lane owns two aligned float4s.
+            #pragma unroll
+            for (int i = 0; i < 2; i++) {
+                reinterpret_cast<float4*>(dst)[i] = make_float4(
+                    acc[g][4*i], acc[g][4*i+1], acc[g][4*i+2], acc[g][4*i+3]);
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; i++) dst[i] = acc[g][i];
+        }
     }
 }
+
+extern "C" __global__ void __launch_bounds__(XQ_PQ8_NW * 32, 4)
+xq_attn_sel_pq8(float* pm, float* pl, float* pacc, const float* qstage, const float* kcvc,
+                const int* sel, const int* pos_sel, const int* slotpos, int nh_packed,
+                long long geom, int split_hd) {
+    XQ_PDL_ENTRY();
+    xq_attn_sel_pq8_body<false>(pm, pl, pacc, qstage, kcvc, sel, pos_sel, slotpos, nh_packed, geom, split_hd);
+}
+
+#ifdef _WIN32
+extern "C" __global__ void __launch_bounds__(XQ_PQ8_NW * 32, 4)
+xq_attn_sel_pq8_n1x(float* pm, float* pl, float* pacc, const float* qstage, const float* kcvc,
+                    const int* sel, const int* pos_sel, const int* slotpos, int nh_packed,
+                    long long geom, int split_hd) {
+    XQ_PDL_ENTRY();
+    xq_attn_sel_pq8_body<true>(pm, pl, pacc, qstage, kcvc, sel, pos_sel, slotpos, nh_packed, geom, split_hd);
+}
+#endif
 
