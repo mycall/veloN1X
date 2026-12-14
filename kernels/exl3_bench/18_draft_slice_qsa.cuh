@@ -996,7 +996,7 @@ xq_wp18_merge(int* __restrict__ sel, int* __restrict__ pos_sel, const float* __r
     __shared__ int sCi[WP18_KMAX];
     __shared__ int hist[256];
     __shared__ int s_bin, s_kp;
-    __shared__ int wgt[2][32], weq[2][32];
+    __shared__ unsigned counts[2][32];
     __shared__ unsigned s_red[32];
     __shared__ int s_cnt[32];
     const unsigned FULL = 0xffffffffu;
@@ -1036,15 +1036,17 @@ xq_wp18_merge(int* __restrict__ sel, int* __restrict__ pos_sel, const float* __r
         mn = __reduce_min_sync(FULL, mn);
         if (lane == 0) s_red[warp] = mn;
         __syncthreads();
-        for (int w = 0; w < nwarps; w++) thr = w ? min(thr, s_red[w]) : s_red[0];
+        thr = __reduce_min_sync(FULL, lane < nwarps ? s_red[lane] : 0xFFFFFFFFu);
     }
-    int cl = 0;                                            // tile entries that can enter
-    for (int i = tid; i < nk; i += blockDim.x) cl += (!filt || __float_as_uint(sS[i]) > thr) ? 1 : 0;
-    cl = __reduce_add_sync(FULL, cl);
-    if (lane == 0) s_cnt[warp] = cl;
-    __syncthreads();
-    int cnt = 0;
-    for (int w = 0; w < nwarps; w++) cnt += s_cnt[w];
+    int cnt = nk;                                          // first tile: every entry can enter
+    if (filt) {
+        int cl = 0;
+        for (int i = tid; i < nk; i += blockDim.x) cl += __float_as_uint(sS[i]) > thr;
+        cl = __reduce_add_sync(FULL, cl);
+        if (lane == 0) s_cnt[warp] = cl;
+        __syncthreads();
+        cnt = __reduce_add_sync(FULL, lane < nwarps ? s_cnt[lane] : 0);
+    }
     const int N = m + cnt;                                 // |U| (valid entries)
     if (filt && cnt == 0 && !last) return;                 // carried list unchanged (block-uniform)
     const int U = m + nk;
@@ -1115,18 +1117,15 @@ xq_wp18_merge(int* __restrict__ sel, int* __restrict__ pos_sel, const float* __r
         const bool gt = valid && key > T;
         const bool eq = valid && key == T;
         const unsigned bg = __ballot_sync(FULL, gt), be = __ballot_sync(FULL, eq);
-        if (lane == 0) { wgt[par][warp] = __popc(bg); weq[par][warp] = __popc(be); }
+        // One iteration covers at most 1024 entries. Neither count can
+        // overflow its half, so one integer sum carries both tallies.
+        if (lane == 0) counts[par][warp] = __popc(bg) | (__popc(be) << 16);
         __syncthreads();
-        int g = (lane < nwarps) ? wgt[par][lane] : 0;
-        int e = (lane < nwarps) ? weq[par][lane] : 0;
-        #pragma unroll
-        for (int off = 1; off < 32; off <<= 1) {
-            const int xg = __shfl_up_sync(FULL, g, off), xe = __shfl_up_sync(FULL, e, off);
-            if (lane >= off) { g += xg; e += xe; }
-        }
-        const int tg = __shfl_sync(FULL, g, 31), te = __shfl_sync(FULL, e, 31);
-        int wg = __shfl_sync(FULL, g, (warp + 31) & 31), we = __shfl_sync(FULL, e, (warp + 31) & 31);
-        if (warp == 0) { wg = 0; we = 0; }
+        const unsigned pair = lane < nwarps ? counts[par][lane] : 0u;
+        const unsigned total = __reduce_add_sync(FULL, pair);
+        const unsigned prior = __reduce_add_sync(FULL, lane < warp ? pair : 0u);
+        const int tg = total & 65535u, te = total >> 16;
+        const int wg = prior & 65535u, we = prior >> 16;
         const int pg = wg + __popc(bg & lt), pe = we + __popc(be & lt);
         const int rem = max(0, kp - run_eq);
         if (gt || (eq && pe < rem)) {

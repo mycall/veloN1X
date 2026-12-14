@@ -111,7 +111,6 @@ pub fn probe_kernel_decode(dir: &str) -> Result<()> {
 // 2. G-A3-5: batch invariance + GEMM correctness vs host reference.
 // ---------------------------------------------------------------------------
 pub fn probe_gemm(dir: &str, widths: &[usize], slab_cols: usize) -> Result<()> {
-    let pack = Exl3Pack::open(dir)?;
     let dev = dev0()?;
     load_module(&dev)?;
     // --binv-section=wp18: only the WP18 prefill-selection section (synthetic; no pack reads).
@@ -132,6 +131,9 @@ pub fn probe_gemm(dir: &str, widths: &[usize], slab_cols: usize) -> Result<()> {
         return probe_gdn_tc2(&dev);
     }
 
+    // The synthetic sections above also exercise kernels used by FP4 models
+    // that do not have an EXL3 pack manifest.
+    let pack = Exl3Pack::open(dir)?;
     for m in pick_modules(&pack) {
         // lm_head: gate on a column slab (the host reference for the full 248320-col
         // matrix would decode 1.27 GB and GEMM it — the slab carries the same per-tile

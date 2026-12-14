@@ -967,3 +967,41 @@ At eight simultaneous 4K prompts, all 4,096 IDs matched plain decoding.
 Aggregate throughput moved from 57.87 to 57.52 tok/s. Each run recorded
 only one DFlash2 round, so this workload mainly checks the shared serving
 path. No multi-GPU measurements were taken.
+
+### Sparse attention merge on N1X
+
+The WP18 merge selects the top scoring blocks and emits them in ascending
+position order. For each group of at most 1,024 entries it packs the counts
+above and equal to the cutoff into two 16-bit halves. Two warp reductions
+give the totals and the counts before each warp. Neither half can overflow.
+The first tile skips the count of eligible entries because all are eligible.
+The scorer, cutoff, tie order and output layout are unchanged.
+
+Use the optimized release with `--probe-exl3-binv --binv-section wp18
+--model-dir <model-directory> --no-update-check`. The synthetic section
+now runs without opening an EXL3 pack. On N1X, 60 cases matched the
+full-matrix implementation across 1,058,302,860 scores and 86,892 sparse
+rows, including 901 sampled boundary ties. All 2,609 PTX entry signatures
+matched across 25 modules.
+
+A separate CUDA event comparison against the merge from `351de73` used
+256 rows, 512 threads and four 8,192-block tiles at position 130,816.
+Each path ran 120 times per score pattern. All 18 combinations of six
+positions and three score patterns matched. These times cover only merge
+and ordered emission, excluding scoring, attention and model inference.
+
+| Scores at 128K | Previous (µs) | Packed counts (µs) |
+|---|---:|---:|
+| Random | 407.25 | 366.47 |
+| Seven distinct values | 248.02 | 223.44 |
+| All zero | 248.36 | 212.67 |
+
+In the Interactive k=3 replay run at 128K, first content changed from
+74.489 to 74.366 s and output throughput including prefill from 5.630 to
+5.641 tok/s. All 512 output IDs matched plain decoding. Both runs logged
+thermal pacing and accepted 241 draft tokens (199 versus 200 rounds).
+A separate pre-change run with `--wp18-rows 1024` measured 74.628 s, so
+the row group remains 256. These small single-run differences provide
+insufficient evidence for an end-to-end speedup. The pinned Rust conversation
+matched all three reference answers and traces at 61.366, 0.365 and 0.464 s
+to first content.
