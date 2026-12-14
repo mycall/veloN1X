@@ -70,6 +70,8 @@ pub(super) const XF_FNS: &[&str] = &[
     #[cfg(all(windows, target_arch = "aarch64"))]
     "xf_nv4_down_mask",
     #[cfg(all(windows, target_arch = "aarch64"))]
+    "xf_nv4_down_single",
+    #[cfg(all(windows, target_arch = "aarch64"))]
     "xf_router_topk_route",
     #[cfg(all(windows, target_arch = "aarch64"))]
     "xf_router_prefill_512",

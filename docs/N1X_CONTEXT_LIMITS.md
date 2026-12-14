@@ -168,6 +168,16 @@ All 5,632 fixed-length generated IDs matched the control. The three Rust answers
 
 ### Native decode kernel changes
 
+For one-row Flash-Next plain decode on Windows ARM64 with MTP explicitly disabled, the single-GPU top-ten path with fused gate/up uses `xf_nv4_down_single`. It compiles the existing down projection with a fixed 640-element input and 2,560-element output. It keeps the same FP16 conversions, FP32 accumulation order and expert indices. Speculative serving, including one-row control steps, still uses the existing kernels.
+
+On the N1X, release PTX `03f4bca0fd373576` matched all 819,200 FP16 outputs across 32 groups of ten experts. In five paired CUDA-event runs, the median of the five per-run medians fell from 37.07 to 36.30 µs per launch. This measures the one-row down projection only. DFlash2 spends much of its time verifying several rows together, so this result cannot predict a session-wide speedup. An alternative that swapped tensor operands gave less than 1% improvement for four-row gate/up and no consistent four-row down improvement. The production kernels retain their operand order.
+
+Use `./scripts/run_qwen38fn.ps1 -Mode Probe -Model DotH` for the model-weight comparison and guard checks. For a separate CUDA benchmark, compile `tests/n1x/down_tiles.cu` with `nvcc -O3 -std=c++17 -arch=sm_121a -Xcompiler /Zc:preprocessor` in the ARM64 Visual Studio developer shell and run the executable with `--single`. It alternates which kernel goes first and reports 41 timed pairs after warm-up. Offline code generation and driver-compiled PTX can give different timings.
+
+With `-Profile Interactive -Model DotH -DisableMtp` and the seeded workload on a fresh server, the comparison at 4K, 16K and 32K gave 25.34/26.32/25.86 decode tok/s on the original kernel and 25.44/26.54/26.03 on the final plain-only build. All 1,536 generated IDs matched. These small differences come from one run per binary. For general coding, DFlash2 remains faster.
+
+An experimental build that also changed one-row control steps matched all 5,632 greedy tokens and all 11 answer checks, but seeded speculative output first differed at token 379 of the 16K request. With `--a-ctrl fixed128 --copy-span off`, the seeded 4K and 16K traces matched and the 32K trace first differed at token 150. Only the modified 32K run logged thermal pacing. The cause remains uncertain, so the specialization is restricted to plain decode.
+
 On the 6,144-core N1X the 2,560 × 640 FP4 gate/up projection uses one outstanding 128-column weight block per warp for a single input row. Multi-row verification keeps two. DFlash2 now runs two query heads per block for its 32-query-head, eight-KV-head, 128-dimensional, eight-row, 2,048-window draft on native Windows ARM64. Both heads reuse each KV load and retain their own softmax reductions. Shared memory is sized for the entire window during CUDA graph capture.
 
 In paired CUDA-event measurements, the single-row FP4 gate/up projection took about 20 µs versus 29 µs previously. At position 32K the paired-head ring took about 0.55 ms versus 1.4 ms. The device probes compared output bytes, including causal and noncausal attention on both sides of the ring wrap. These timings cover individual kernels.

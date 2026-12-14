@@ -330,6 +330,15 @@ xf_nv4_decode_gu_mask(const uint8_t* W, const uint8_t* S, const float* GS, const
     xf_decode_gu<true>(W, S, GS, X, din, idxmap, esel, M, K, mi, ids, masks);
 }
 
+// A single Flash-Next row uses every selected slot. Fixing the dimensions
+// here lets the compiler remove the second row group and the dynamic K loop.
+extern "C" __global__ void __launch_bounds__(128)
+xf_nv4_down_single(const uint8_t* W, const uint8_t* S, const float* GS, const __half* din,
+                   __half* yd, const int* idxmap, const int* esel) {
+    XF_PDL_ENTRY();
+    xf_nv4_moe_body<true>(W, S, GS, din, 640, yd, idxmap, esel, 1, 640, 2560, 2560);
+}
+
 extern "C" __global__ void __launch_bounds__(128)
 xf_nv4_down_mask(const uint8_t* W, const uint8_t* S, const float* GS, const __half* din,
                  __half* yd, const int* idxmap, const int* esel, const unsigned* masks,

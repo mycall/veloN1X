@@ -91,6 +91,17 @@ pub(crate) fn moe_experts_decode(l: &Launcher, sc: &mut Scratch, fx: &FxMoe, h: 
         xqlaunch!(l, "xq_moe_gate_mul", ((emax * m * mi).div_ceil(256) as u32, 1, 1), (256, 1, 1), 0,
                   (&mut sc.din, &sc.ygu, (m * mi) as i64, &sc.esel))?;
     }
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    static PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    if fused && single_gpu_top10 && m == 1 && *PLAIN.get_or_init(crate::exl3_forward::mtp_disabled_by_opt) {
+        // The fused gate predicate checks h == 2560, mi == 640 and native E2M1 conversion.
+        // Keep DFlash2 and MTP control rounds on the original projection.
+        static ANNOUNCE: std::sync::Once = std::sync::Once::new();
+        ANNOUNCE.call_once(|| crate::reprintln!("[N1X] plain decode dispatched xf_nv4_down_single"));
+        return xflaunch!(l, "xf_nv4_down_single", ((h / 64) as u32, emax as u32, 1), (128, 1, 1), 0,
+                         (&fx.dn_w, &fx.dn_s, &fx.gs, &sc.din, &mut sc.yd, &sc.idxmap, &sc.esel));
+    }
     if masked_down {
         static ANNOUNCE: std::sync::Once = std::sync::Once::new();
         ANNOUNCE.call_once(|| crate::reprintln!("[N1X] NVFP4 routed down stores only selected token rows"));

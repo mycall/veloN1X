@@ -50,6 +50,17 @@ pub(super) fn check(dev: &Arc<CudaDevice>, l: &Launcher, fx: &FxMoe) -> Result<(
             xflaunch!(l, "xf_nv4_down_mask", down_grid, (128, 1, 1), 0,
                       (&fx.dn_w, &fx.dn_s, &fx.gs, din_p, yd_p, &idx, &esel, mask_p, m as i32, MI as i32, H as i32))?;
             dev.synchronize()?;
+            if m == 1 {
+                let single = dev.htod_sync_copy(&vec![GUARD; PAD + slots * H + PAD])?;
+                let single_p = *single.device_ptr() + (2 * PAD) as u64;
+                xflaunch!(l, "xf_nv4_down_single", down_grid, (128, 1, 1), 0,
+                          (&fx.dn_w, &fx.dn_s, &fx.gs, &din_ref, single_p, &idx, &esel))?;
+                let got = dev.dtoh_sync_copy(&single)?;
+                let end = PAD + active * H;
+                anyhow::ensure!(got[PAD..end] == dev.dtoh_sync_copy(&yd_ref)? &&
+                                got[..PAD].iter().chain(&got[end..]).all(|&v| v == GUARD),
+                                "single-row down projection or guards differ");
+            }
             let mask_host = dev.dtoh_sync_copy(&masks)?;
             anyhow::ensure!(mask_host[1..1 + active] == expected_masks && mask_host[0] == MASK_GUARD
                             && mask_host[1 + active..].iter().all(|&v| v == MASK_GUARD),

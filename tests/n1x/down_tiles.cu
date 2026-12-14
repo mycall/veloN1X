@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -84,7 +85,64 @@ static void probe(const std::vector<int>& counts, int mt, const uint8_t* w, cons
     check(cudaEventDestroy(stop));
 }
 
-int main() {
+// Rotate expert sets so consecutive launches do not repeatedly hit the same
+// weights in cache. Compare every output before collecting device timings.
+static void single_row(const uint8_t* w, const uint8_t* s, const float* gs, std::mt19937& rng) {
+    constexpr int top = 10, groups = 32;
+    std::vector<int> experts(groups * top);
+    for (int i = 0; i < groups * top; ++i) experts[i] = (i * 173 + 511) % E;
+    Buffer<int> idx(experts), active(std::vector<int>{top});
+    std::vector<__half> input(top * K);
+    for (auto& v : input) v = __float2half((int(rng() % 2001) - 1000) * 0.001f);
+    Buffer<__half> x(input), a(top * H), b(top * H);
+    auto run = [&](int variant, int group) {
+        const int* ids = idx.ptr + group * top;
+        const dim3 grid(H / 64, top);
+        if (variant) xf_nv4_down_single<<<grid,128>>>(w,s,gs,x.ptr,b.ptr,ids,active.ptr);
+        else xf_nv4_moe<<<grid,128>>>(w,s,gs,x.ptr,K,a.ptr,ids,active.ptr,1,K,H,H);
+        check(cudaGetLastError());
+    };
+    std::vector<uint16_t> ref(top * H), got(top * H);
+    constexpr size_t bytes = top * H * sizeof(uint16_t);
+    for (int g = 0; g < groups; ++g) {
+        check(cudaMemset(a.ptr, 0xa5, bytes));
+        check(cudaMemset(b.ptr, 0x5a, bytes));
+        run(0, g);
+        run(1, g);
+        check(cudaMemcpy(ref.data(), a.ptr, bytes, cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(got.data(), b.ptr, bytes, cudaMemcpyDeviceToHost));
+        if (ref != got) {
+            std::fprintf(stderr, "single-row mismatch in expert group %d\n", g);
+            std::exit(1);
+        }
+    }
+    cudaEvent_t start, stop;
+    check(cudaEventCreate(&start));
+    check(cudaEventCreate(&stop));
+    std::puts("pair,generic_us,single_us");
+    for (int pair = 0; pair < 42; ++pair) {
+        float us[2];
+        for (int j = 0; j < 2; ++j) {
+            int v = (pair + j) % 2;
+            check(cudaEventRecord(start));
+            for (int g = 0; g < groups; ++g) run(v, g);
+            check(cudaEventRecord(stop));
+            check(cudaEventSynchronize(stop));
+            float ms;
+            check(cudaEventElapsedTime(&ms, start, stop));
+            us[v] = ms * 1000.f / groups;
+        }
+        if (pair) std::printf("%d,%.3f,%.3f\n", pair, us[0], us[1]);
+    }
+    check(cudaEventDestroy(start));
+    check(cudaEventDestroy(stop));
+}
+
+int main(int argc, char** argv) {
+    if (argc > 2 || (argc == 2 && std::strcmp(argv[1], "--single"))) {
+        std::fprintf(stderr, "Usage: down_tiles.exe [--single]\n");
+        return 2;
+    }
     std::mt19937 rng(4831);
     std::vector<uint8_t> codes(size_t(E)*K*H/2), scales(codes.size()/8);
     for (auto& v : codes) v = uint8_t(rng());
@@ -93,6 +151,10 @@ int main() {
     for (auto& v : gains) v = 0.03f + float(rng()%997)*0.0001f;
     Buffer<uint8_t> w(codes), s(scales);
     Buffer<float> gs(gains);
+    if (argc == 2) {
+        single_row(w.ptr, s.ptr, gs.ptr, rng);
+        return 0;
+    }
     std::puts("distribution,routes,mt,pair,full_us,partial_us");
     std::vector<int> counts(E);
     // Exercise every tail and the transition to the next list entry.
