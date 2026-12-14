@@ -97,10 +97,10 @@ impl FwdModel {
     }
 
     pub(super) fn moe_prefill(&self, l: &Launcher, psc: &mut PrefillScratch, moe: &MoeLayer, c: usize,
-                   rb: &ReconBufs) -> Result<()> {
+                   rb: &ReconBufs, profile: &mut PrefillProfile) -> Result<()> {
         if moe.dense { return self.dense_mlp_prefill(l, psc, moe, c, rb); } // EXL27B
         if moe.split.is_some() { return self.moe_split_prefill(l, psc, moe, c, rb); } // EXL27B
-        if moe.fx.is_some() || moe.router_bf { return fp4l_fwd::moe_prefill(self, l, psc, moe, c, rb); } // FP4L: its own copy
+        if moe.fx.is_some() || moe.router_bf { return fp4l_fwd::moe_prefill(self, l, psc, moe, c, rb, profile); } // FP4L: its own copy
         // K35 (2026-10-31): fractional-k2 routed experts (k2 = 3/5/7 -> K = 1.5/2.5/3.5) prefill on the
         // device-routed arm's wide-tiles kernel (exl3_hmma_gemm_wide_tiles, EXL3_FRAC_BITS case = the
         // HALF twin of exl3_gemm_body_wide) — the arm every default boot takes. Only the host-routed

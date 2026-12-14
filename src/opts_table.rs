@@ -917,6 +917,8 @@ pub const REG: &[Opt] = &[
           help: "WP16 probe tail" },
     Opt { flag: "wp16-xcheck", env: "GB10_WP16_XCHECK", ty: Ty::Flag, def: "off", cat: Cat::Diag, scope: Scope::Spmd, vis: Vis::Adv,
           help: "WP16 eager cross-check" },
+    Opt { flag: "exl3-prefill-profile", env: "", ty: Ty::Flag, def: "off", cat: Cat::Diag, scope: Scope::Spmd, vis: Vis::Adv,
+          help: "Report CUDA stream milliseconds by stage for each eager EXL3 prefill chunk" },
     Opt { flag: "wp18-off", env: "GB10_WP18_OFF", ty: Ty::Flag, def: "off", cat: Cat::Exl3, scope: Scope::Spmd, vis: Vis::Adv,
           help: "WP18 escape" },
     Opt { flag: "wp18-rows", env: "GB10_WP18_ROWS", ty: Ty::Int, def: "256", cat: Cat::Exl3, scope: Scope::Spmd, vis: Vis::Adv,

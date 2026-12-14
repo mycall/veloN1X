@@ -415,7 +415,7 @@ impl FwdModel {
             if pf_defer { pend = Some(yatt); } else { self.hc_post_rows(l, psc, yatt, r)?; }
             self.hc_pre_rows_n(l, psc, &layer.hc_mlp, r, pend.take(), false)?;
             t16!(psc.x, format!("xpre_mlp{li}"), h);
-            self.moe_prefill(l, psc, &layer.moe, r, &rb)?;
+            self.moe_prefill(l, psc, &layer.moe, r, &rb, &mut PrefillProfile::off())?;
             t32!(psc.logits_r, format!("rlog{li}"), ne);
             ti!(psc.ids, format!("w_ids{li}"), topk);
             t32!(psc.wts, format!("w_wts{li}"), topk);

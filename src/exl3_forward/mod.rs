@@ -269,6 +269,8 @@ pub use self::pack::*;
 mod ple;
 pub(crate) use self::ple::*;
 mod prefill;
+mod prefill_profile;
+use prefill_profile::PrefillProfile;
 mod prefill_attn;
 mod prefill_hc;
 mod prefill_moe;

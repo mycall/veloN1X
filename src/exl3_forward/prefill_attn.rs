@@ -10,9 +10,10 @@ impl FwdModel {
     /// runs over all c rows (a 640-wide GEMV — noise next to the chunk's GEMMs) and
     /// only the sparse row range consumes it. Splits = 1 (one block per row x kv head).
     pub(super) fn qsa_attn_prefill_rows(&self, l: &Launcher, psc: &mut PrefillScratch, a: &AttnLayer, att_i: usize,
-                             slot: usize, pos0: usize, t0: usize, c: usize) -> Result<()> {
+                             slot: usize, pos0: usize, t0: usize, c: usize, profile: &mut PrefillProfile) -> Result<()> {
         self.qsa_pf_index_rows(l, psc, a, att_i, c)?;
-        self.qsa_pf_sparse_rows(l, psc, a, att_i, slot, pos0, t0, c, 0)
+        profile.mark("qsa_index")?;
+        self.qsa_pf_sparse_rows(l, psc, a, att_i, slot, pos0, t0, c, 0, profile)
     }
 
     /// QSA prefill step 1 over rows [0, c) of the pass: indexer projection -> bf16 -> q heads
@@ -50,7 +51,7 @@ impl FwdModel {
     /// gathered attention into psc.normed. r0 = 0 is the unpacked chunk.
     #[allow(clippy::too_many_arguments)]
     fn qsa_pf_sparse_rows(&self, l: &Launcher, psc: &mut PrefillScratch, a: &AttnLayer, att_i: usize,
-                          slot: usize, pos0: usize, t0: usize, c: usize, r0: usize) -> Result<()> {
+                          slot: usize, pos0: usize, t0: usize, c: usize, r0: usize, profile: &mut PrefillProfile) -> Result<()> {
         let cfg = self.acfg_i(att_i); // TP-B: per-rank heads (trunk) / global (the replicated head)
         let (_ix, params) = a.idx.as_ref().and_then(|i| i.params.as_ref().map(|p| (i, p)))
             .expect("qsa_attn_prefill_rows: indexer without params");
@@ -134,7 +135,8 @@ impl FwdModel {
                           (*pc.device_ptr() as u64, *psc.qsa_scores.device_ptr() as u64, nc, 0i64, 0i64))?;
             }
         }
-        // 4. q staging + gathered attention over the sparse rows (splits = 1)
+        profile.mark("qsa_select")?;
+        // 4. q staging + gathered attention over the sparse rows
         let nh_p = (cfg.num_heads as i32) | ((cfg.num_kv_heads as i32) << 16);
         let hd_p = (cfg.head_dim as i32) | ((cfg.rotary_dim as i32) << 16);
         // S-A3-s FIX: a qg row is [q|gate] per head = num_heads * 2*head_dim f16 values, i.e.
@@ -667,7 +669,7 @@ impl FwdModel {
             } else { n };
             if t > 0 { self.dense_attn_rows_off(l, psc, a, att_i, sg.slot, pos0, t, sg.r0)?; }
             if t < n {
-                self.qsa_pf_sparse_rows(l, psc, a, att_i, sg.slot, pos0, t, n, sg.r0)?;
+                self.qsa_pf_sparse_rows(l, psc, a, att_i, sg.slot, pos0, t, n, sg.r0, &mut PrefillProfile::off())?;
             } else if idx_live {
                 let keys_p = self.qsa_keys_p(att_i).unwrap();
                 self.qsa_pool_range(l, a, att_i, keys_p, sg.slot, pos0, n)?;

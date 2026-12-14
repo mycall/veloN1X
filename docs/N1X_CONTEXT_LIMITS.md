@@ -1005,3 +1005,53 @@ the row group remains 256. These small single-run differences provide
 insufficient evidence for an end-to-end speedup. The pinned Rust conversation
 matched all three reference answers and traces at 61.366, 0.365 and 0.464 s
 to first content.
+
+### Eager prefill stage timings
+
+Add `--exl3-prefill-profile` to an EXL3 or FP4-Local server to print a
+`[prefill-ms]` line per eager chunk. Exclude startup warmups before
+`SERVING`. Each field sums CUDA event intervals on the forward stream
+over all layers of that chunk. The profiler reads events after the normal
+chunk synchronization. It is off by default and skips graph capture.
+Event placement can perturb timing. Stream idle time, host stalls and
+waits on other streams can be included. The total excludes time outside
+the forward pass, including draft priming and between-chunk scheduling.
+
+- `norm` includes the hyper-connection projections, normalization and mixing.
+- `gdn_in`, `gdn_core` and `gdn_out` split the recurrent mixer.
+- `qkv` and `attn_out` are projections. For single-segment prefill, sum
+  `attn`, `qsa_index`, `qsa_select` and `qsa_gather` for the attention
+  body. The gather includes query staging and split combination. Packed
+  passes report the whole attention body under `attn`.
+- For FP4-Local experts, `route` includes tile construction, `gate_up`
+  includes activation and `down` is the routed down projection. The
+  remaining shared expert, combine and residual work falls under `moe_tail`.
+  Other expert formats report the complete expert pass under `moe_tail`.
+- `pacing` covers the in-pass thermal check. The governor can also wait
+  outside the measured interval.
+
+Interactive k=3 replay with a cold 128K prompt, 32 chunks and 512 sampled
+output tokens. The first profiler build used one aggregate attention field.
+The default attention body accounted for 22.89 of 73.71 stream seconds
+(31.1%). Hyper-connections and normalization took 17.6%, routed gate/up
+10.1%, routed down 6.5% and routing 1.0%. Attention averaged 590 ms per
+chunk at starting positions 4,096 through 16,384 and 821 ms at 110,592
+through 122,880.
+
+| Attention | First content (s) | Output tok/s including prefill | Seeded result |
+|---|---:|---:|---|
+| Default Q8 | 74.479 | 5.64 | All 512 IDs matched plain |
+| `--exl3-sel-tc on` | 66.224 | 6.24 | First difference at token 90 |
+
+Both requests had the same prompt hash. The Tensor Core gather uses f16
+operands and a different summation order. The differing sampled continuation
+does not establish a difference in task accuracy. Keep the default gather
+when reproducing the reference sequence matters.
+
+For the pinned Rust conversation, the detailed profiler measured 60.92 s
+on the first prompt. The PLE embedding stage accounted for 22.07 s (36.2%),
+sparse gather 10.04 s (16.5%), and sparse selection 1.10 s (1.8%).
+First content took 61.495 s with default attention and 56.722 s with
+Tensor Core attention. Both produced all three correct arrays and matched
+the uncached greedy traces. These three questions do not establish general
+quality equivalence for the alternate arithmetic.

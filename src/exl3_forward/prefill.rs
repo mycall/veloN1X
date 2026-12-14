@@ -405,6 +405,7 @@ impl FwdModel {
         // TP-B: prefill is TP-wired (EP experts + head-sharded mixers + row-parallel reduces).
         let _tc = tune::enter(tune::Ctx::prefill(c)); // TUNE family scope
         let l = Launcher { dev: &self.dev, stream: &self.stream };
+        let mut profile = PrefillProfile::new(self)?;
         // S-A3-f-g: reconstruct+cuBLASLt handles (env-gated inside exl3_chain_rb).
         let rb = self.recon_bufs(psc);
         let rmin = recon_min_rows();
@@ -523,10 +524,12 @@ impl FwdModel {
         let sp = self.sp_rows_for(psc, c);
         let sp_from = if ple_live { 1 } else { 0 };
         let spl = |li: usize| if li >= sp_from { sp } else { None };
+        profile.mark("setup")?;
         for (li, layer) in self.layers.iter().enumerate() {
             // NIGHT1: the thermal governor inside the pass (a no-op on a cool box; a hot box drains and idles the GPU)
             if li > 0 && li % crate::thermal::PASS_EVERY_LAYERS == 0 {
                 crate::thermal::pace_pass(self.stream_capturing(), || Ok(self.dsync()?))?;
+                profile.mark("pacing")?;
             }
             // S-A3-f-b FIX: PLE injects at the LAYER-1 boundary (decode injects
             // inside the layer loop before block 1's hc_pre) - the pre-loop call
@@ -535,12 +538,14 @@ impl FwdModel {
                 // (layer 0's MoE reduce takes no hook when the PLE follows, so `normed` is false here)
                 if let Some(y) = pend.take() { self.hc_post_rows(&l, psc, y, c)?; } // A5-P2: PLE reads resid
                 self.ple_forward_segs(&l, psc, toks, segs)?;
+                profile.mark("ple")?;
             }
             match spl(li) {
                 Some(s) => self.hc_pre_rows_sp(&l, psc, &layer.hc_attn, s, pend.take(), std::mem::take(&mut normed), true)?,
                 None => self.hc_pre_rows_n(&l, psc, &layer.hc_attn, c, pend.take(), std::mem::take(&mut normed))?,
             }
             self.tr_u16(ld, false, li, &psc.x, &format!("xpre{li}"), c * h)?;
+            profile.mark("norm")?;
             match &layer.mixer {
                 Mixer::Gdn(g) => {
                     exl3_chain_rb(&l, &g.in_qkv, &psc.x, &mut psc.chain_xh, &mut psc.chain_yraw, &mut psc.qkv, c, &psc.chain_ws, &rb)?;
@@ -567,6 +572,7 @@ impl FwdModel {
                         xq_gemm_f16_small!(l, &mut psc.b_out, &g.b_w, &psc.x, c, nh, h)?;
                     }
                     self.tr_u16(ld, true, li, &psc.a_out, &format!("g{li}_a"), c * nh)?;
+                    profile.mark("gdn_in")?;
                     self.tr_u16(ld, true, li, &psc.b_out, &format!("g{li}_b"), c * nh)?;
                     // PACKPF (from GitHub andersc's PACK-PF): the parallel conv's output stays in chain_xh and
                     // the scan reads it there — the copy back into qkv is skipped (chain_xh is dead until the
@@ -704,15 +710,18 @@ impl FwdModel {
                              (&mut psc.normed, &psc.core, &psc.zbuf, &g.norm, vd as i32, nh as i32, c as i32, cfg.rms_eps))?;
                     }
                     self.tr_u16(ld, true, li, &psc.normed, &format!("g{li}_gate"), c * vd)?;
+                    profile.mark("gdn_core")?;
                     let hk = self.pf_hook(psc, &layer.hc_mlp, *psc.mixer_out.device_ptr() as u64, ov_rows);
                     normed = self.chain_o_rb(&l, &g.out_proj, &psc.normed, &mut psc.chain_xh, &mut psc.chain_yraw, &mut psc.mixer_out, c, &psc.chain_ws, &rb, hk, spl(li))?; // TP-B: row-parallel -> all-reduce (TP-SP: reduce-scatter)
 
                     gdn_i += 1;
+                    profile.mark("gdn_out")?;
                 }
                 Mixer::Attn(a) => {
                     exl3_chain_rb(&l, &a.q_proj, &psc.x, &mut psc.chain_xh, &mut psc.chain_yraw, &mut psc.qg, c, &psc.chain_ws, &rb)?;
                     exl3_chain_rb(&l, &a.k_proj, &psc.x, &mut psc.chain_xh, &mut psc.chain_yraw, &mut psc.kp, c, &psc.chain_ws, &rb)?;
                     exl3_chain_rb(&l, &a.v_proj, &psc.x, &mut psc.chain_xh, &mut psc.chain_yraw, &mut psc.vp, c, &psc.chain_ws, &rb)?;
+                    profile.mark("qkv")?;
                     let nh_a = cfg.num_heads;
                     let nkv = cfg.num_kv_heads;
                     let hd = cfg.head_dim;
@@ -720,6 +729,7 @@ impl FwdModel {
                     let slot_pos0: i32 = (slot as i32) | ((pos0 as i32) << 12);
                     if multi {
                         self.attn_prefill_segs(&l, psc, a, att_i, segs, c)?;
+                        profile.mark("attn")?;
                         let hk = self.pf_hook(psc, &layer.hc_mlp, *psc.mixer_out.device_ptr() as u64, ov_rows);
                         normed = self.chain_o_rb(&l, &a.o_proj, &psc.normed, &mut psc.chain_xh, &mut psc.chain_yraw, &mut psc.mixer_out, c, &psc.chain_ws, &rb, hk, spl(li))?;
                         att_i += 1;
@@ -793,15 +803,19 @@ impl FwdModel {
                         }
                     }
                     if t < c {
-                        self.qsa_attn_prefill_rows(&l, psc, a, att_i, slot, pos0, t, c)?;
+                        profile.mark("attn")?;
+                        self.qsa_attn_prefill_rows(&l, psc, a, att_i, slot, pos0, t, c, &mut profile)?;
+                        profile.mark("qsa_gather")?;
                     } else {
                         // S-A3-r FIX: fully-dense chunk — still append its raw indexer keys.
                         self.qsa_keys_append_dense_rows(&l, psc, a, att_i, slot, pos0, c)?;
+                        profile.mark("attn")?;
                     }
                     let hk = self.pf_hook(psc, &layer.hc_mlp, *psc.mixer_out.device_ptr() as u64, ov_rows);
                     normed = self.chain_o_rb(&l, &a.o_proj, &psc.normed, &mut psc.chain_xh, &mut psc.chain_yraw, &mut psc.mixer_out, c, &psc.chain_ws, &rb, hk, spl(li))?; // TP-B: row-parallel -> all-reduce (TP-SP: reduce-scatter)
                     att_i += 1;
                     }
+                    profile.mark("attn_out")?;
                 }
             }
             let yatt_p = *psc.mixer_out.device_ptr() as u64;
@@ -821,7 +835,8 @@ impl FwdModel {
                           else { self.pf_hook(psc, next_hc, *psc.moe_out.device_ptr() as u64, ov_rows) };
             psc.pf_hooked = false;
             psc.sp_rows = spl(li); // TP-SP: the EP combine reduce-scatters into the own rows
-            let r = self.moe_prefill(&l, psc, &layer.moe, c, &rb);
+            profile.mark("norm")?;
+            let r = self.moe_prefill(&l, psc, &layer.moe, c, &rb, &mut profile);
             psc.sp_rows = None;
             r?;
             normed = std::mem::take(&mut psc.pf_hooked);
@@ -874,6 +889,7 @@ impl FwdModel {
                 if spd.fault_layer == Some(li) { self.sp_fault_flip(psc, s.own.0, li)?; }
             }
             self.tr_f32(ld, false, li, &psc.resid, &format!("layer{li}"), c)?;
+            profile.mark("moe_tail")?;
         }
         // final mixer over all rows (resid streams), then the LAST row through
         // lm_head (the only logits prefill needs).
@@ -941,9 +957,11 @@ impl FwdModel {
                 if ld.map_or(false, |x| x.sp.is_some()) { self.tr_f32(ld, false, 0, &psc.hfill_carry, "hcarry", 1)?; }
             }
         }
+        profile.mark("finish")?;
         self.dsync()?;
         // WP05: the NULL-stream sync retired every pinned-stage copy of this chunk
         if let Some(st) = psc.wp05.as_mut() { st.inflight_tab = false; st.inflight_ple = false; }
+        profile.report(pos0, c)?;
         Ok(())
     }
 

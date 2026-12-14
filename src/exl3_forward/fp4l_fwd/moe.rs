@@ -124,7 +124,7 @@ pub(crate) fn moe_experts_decode(l: &Launcher, sc: &mut Scratch, fx: &FxMoe, h: 
 /// trellis arm (--exl3-moe-recon-min / --exl3-moe-devroute=0) cannot serve NVFP4 experts: those EXL3 levers are
 /// not applied here (one line at the first prefill that asks for them).
 pub(crate) fn moe_prefill(fm: &FwdModel, l: &Launcher, psc: &mut PrefillScratch, moe: &MoeLayer, c: usize,
-                          rb: &ReconBufs) -> Result<()> {
+                          rb: &ReconBufs, profile: &mut PrefillProfile) -> Result<()> {
     let fx = moe.fx.as_ref().context("FP4L prefill MoE: a stored-bf16 router on a layer without NVFP4 experts")?;
     let (h, ne, topk, mi) = (fm.cfg.hidden_size, fm.cfg.num_experts, fm.cfg.num_experts_per_tok, fm.cfg.moe_intermediate_size);
     let mt: usize = match tune::get(&T_WIDE_MT, &l.cx()) { v @ (1 | 2 | 4 | 8) => v as usize, _ => pfx1_moe_mt(c) };
@@ -217,7 +217,9 @@ NVFP4 form: the FP4-Local experts keep the device-routed tile lists");
         xqlaunch!(l, "xq_moe_pf_ep_fill", (r.div_ceil(256).min(1024) as u32, 1, 1), (256, 1, 1), 0,
                   (&psc.offs_row, ne as i32, r as i32, &mut psc.row_tok, &mut psc.row_eidx))?;
     }
-    moe_experts_prefill(l, psc, fx, h, mi, r, &groups)?;
+    profile.mark("route")?;
+    moe_experts_prefill(l, psc, fx, h, mi, r, &groups, profile)?;
+    profile.mark("down")?;
     fm.moe_prefill_tail(l, psc, moe, c, rb)
 }
 
@@ -226,7 +228,7 @@ NVFP4 form: the FP4-Local experts keep the device-routed tile lists");
 /// The separate path writes both projections to ygu and applies gate_mul. Down tiles read din.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn moe_experts_prefill(l: &Launcher, psc: &mut PrefillScratch, fx: &FxMoe, h: usize, mi: usize, r: usize,
-                                  groups: &[(usize, u64, u64, u32)]) -> Result<()> {
+                                  groups: &[(usize, u64, u64, u32)], profile: &mut PrefillProfile) -> Result<()> {
     anyhow::ensure!(h < (1 << 15) && 2 * mi < (1 << 15) && (2 * mi) % 128 == 0 && h % 128 == 0,
                     "FP4L prefill MoE: h {h} / mi {mi} outside the xf_nv4_tiles contract");
     crate::metrics::fp4l_moe(17);
@@ -268,6 +270,7 @@ pub(crate) fn moe_experts_prefill(l: &Launcher, psc: &mut PrefillScratch, fx: &F
         xqlaunch!(l, "xq_moe_gate_mul", (((r * mi) as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
                   (&mut psc.din, &psc.ygu, mi as i64, &psc.moerows))?;
     }
+    profile.mark("gate_up")?;
     for &(gmt, tp, np, cap) in groups {
         let (f, _) = nv4_tiles_fn(gmt);
         let f = nv4_tc_fn(gmt).unwrap_or(f);
