@@ -64,6 +64,10 @@ try {
     if ($LASTEXITCODE) { throw 'Could not compile the native PLE read-ahead test' }
     & target/n1x_ple_read_ahead_tests.exe
     if ($LASTEXITCODE) { throw 'PLE read-ahead changed the requested histories' }
+    & rustc --edition=2021 --target aarch64-pc-windows-msvc --test -O src/exl3_forward/ple/ahead.rs -o target/n1x_ple_ahead_tests.exe
+    if ($LASTEXITCODE) { throw 'Could not compile the PLE preparation tests' }
+    & target/n1x_ple_ahead_tests.exe
+    if ($LASTEXITCODE) { throw 'PLE preparation handoff or cancellation failed' }
     $oldManifest = $env:CARGO_MANIFEST_DIR
     try {
         $env:CARGO_MANIFEST_DIR = (Get-Location).Path

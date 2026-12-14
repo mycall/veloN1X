@@ -343,19 +343,10 @@ impl Exl3Scheduler {
         }
         let mut admission_ms = 0.0;
         let mut gi = 0;
+        let mut ahead = crate::exl3_forward::PleAhead::default();
         while let Some(&end) = grid.get(gi) {
             gi += 1;
             self.pool_emergency(); // PFXPOOL2: a long prefill must not run the box into the memory watchdog
-            // FP4L-SPEED1: the next chunk's n-gram rows start loading from the drive while this chunk runs
-            if target_ms > 0 && end < n {
-                // Lookahead only warms the page cache. Predict the current width.
-                self.model.ple_warm_ahead(prompt, end, (end + width).min(n));
-            } else if let Some(&next_end) = grid.get(gi) {
-                if n_dec != 0 || queue.is_some() || self.paused_pf.is_some()
-                    || !self.model.plan_ple_ahead(self.psc.as_mut().unwrap(), prompt, end, next_end) {
-                    self.model.ple_warm_ahead(prompt, end, next_end);
-                }
-            }
             // (re-borrowed per chunk: the interleave hook at the end of the body needs all of self)
             let psc = self.psc.as_mut().unwrap();
             if pos > from {
@@ -369,6 +360,16 @@ impl Exl3Scheduler {
                     return Ok(false);
                 }
             }
+            // Schedule SSD reads only after the disconnect check. Dropping
+            // this range signals any outstanding preparation to stop.
+            if target_ms > 0 && end < n {
+                self.model.ple_warm_ahead(prompt, end, (end + width).min(n));
+            } else if let Some(&next_end) = grid.get(gi) {
+                if n_dec != 0 || queue.is_some() || self.paused_pf.is_some()
+                    || !self.model.plan_ple_ahead(&mut ahead, psc, prompt, end, next_end) {
+                    self.model.ple_warm_ahead(prompt, end, next_end);
+                }
+            }
             let toks: Vec<i32> = prompt[pos..end].iter().map(|&t| t as i32).collect();
             let t_chunk = std::time::Instant::now();
             // Keep full capture on tensor-parallel ranks so collective calls
@@ -380,7 +381,7 @@ impl Exl3Scheduler {
                 0
             };
             let draft_rows = if self.tp.is_some() { toks.len() } else { live };
-            self.model.prefill_serve_chunk(psc, &toks, pos, slot, draft_rows)?;
+            self.model.prefill_serve_chunk(psc, &toks, pos, slot, draft_rows, &mut ahead)?;
             if sched_trace_on() {
                 crate::rprintln!("[sched-trace] t={:.3} prefill slot={slot} rows={} end={end} of {n} ms={:.2}", wall_now(),
                                  end - pos, t_chunk.elapsed().as_secs_f64() * 1e3);

@@ -267,6 +267,7 @@ mod mtp_tap;
 mod pack;
 pub use self::pack::*;
 mod ple;
+pub(crate) use ple::ahead::PleAhead;
 pub(crate) use self::ple::*;
 mod prefill;
 mod prefill_profile;
@@ -1124,8 +1125,6 @@ pub struct PrefillScratch {
     cnt: CudaSlice<i32>,
     moerows: CudaSlice<i32>,
     // PLE
-    ple_next: Option<Vec<[i32; 3]>>,
-    ple_ready: Option<ple::PreparedRows>,
     ple_emb: CudaSlice<u16>,
     ple_key16: CudaSlice<u16>,
     ple_val: CudaSlice<u16>,

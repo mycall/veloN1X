@@ -1095,3 +1095,41 @@ that wait by 18.359 seconds (30.0%). All Rust runs used fresh servers and
 matched the three graded reference answers and their token traces.
 The page cache was not flushed between runs. No concurrent speedup is
 inferred from the single-client measurement.
+
+### Cancellation during SSD preparation
+
+Each prefill range owns its planned histories and outstanding gather.
+A disconnect detected at a chunk boundary drops the range before the
+scheduler queues another read. A changed history also signals the worker.
+In both cases, the serving thread continues without waiting for the worker.
+Readers check cancellation between embedding rows. Already issued reads
+can finish. This does not interrupt a GPU chunk in progress.
+
+Run `scripts/bench_n1x_coding.py` with `--cancel-first --long-source
+--expect-reuse` and the same `--source-dir`, `--reference`, `--port`,
+`--output` and `--token-log` as the long Rust test. Use a fresh dedicated
+Interactive server with `-DumpTokens` and engine arguments
+`--n1x-ple-ahead --log-level debug --spec-sampling replay`. The test
+waits for the first prepared chunk to be consumed before closing the
+stream, then checks the server's cancellation report before grading.
+
+On the N1X release, the server stopped at row 8,192 of 74,695. With
+the sources pinned to `1741f33`, the next request reused zero rows and
+produced first content in 41.180 s. Follow-ups reused 74,757 and 74,825
+rows and started in 0.390 and 0.463 s. All three answers and token
+traces matched the uncached reference.
+
+Fresh servers ran `--sampled --cells 2x16384 8x4096` with k=3 replay.
+All 5,120 IDs and the text and prompt hashes matched between settings.
+The eight-client results also matched the prior plain reference.
+
+| Workload | Preparation | Aggregate output tok/s | Last first content (s) | Longest event gap (s) |
+|---|---|---:|---:|---:|
+| 2 × 16K | Off | 23.57 | 20.145 | 1.380 |
+| 2 × 16K | On | 24.10 | 19.978 | 1.400 |
+| 8 × 4K | Off | 52.62 | 21.692 | 1.533 |
+| 8 × 4K | On | 58.86 | 22.493 | 1.610 |
+
+These are single runs with thermal pacing. A 4K request fits in one
+4,096-row chunk and has no next chunk to prepare. The eight-client
+difference cannot be attributed to embedding preparation.

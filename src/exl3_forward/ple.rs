@@ -5,35 +5,12 @@
 use super::*;
 
 mod read_ahead;
+pub(super) mod ahead;
 #[cfg(all(windows, target_arch = "aarch64"))]
 mod row_reuse;
 
-/// One speculative CPU gather. Never touch the live slot history or GPU
-/// buffers on the worker. Only the normal prefill path publishes the rows.
-pub(super) struct PreparedRows {
-    worker: std::thread::JoinHandle<Result<(Vec<[i32; 3]>, Vec<u16>)>>,
-}
-
-impl PreparedRows {
-    pub(super) fn start(table: Arc<PleDev>, histories: Vec<[i32; 3]>) -> Option<Self> {
-        let worker = std::thread::Builder::new().name("ple-ahead".into()).spawn(move || {
-            let mut rows = vec![0; histories.len() * 2560];
-            table.rows_par(&histories, &mut rows, false)?;
-            Ok((histories, rows))
-        }).ok()?;
-        Some(Self { worker })
-    }
-
-    pub(super) fn consume(self, actual: &[[i32; 3]]) -> Option<Vec<u16>> {
-        // Prefix restoration, cancellation or a different schedule can change
-        // the history. Retry the ordinary gather on any mismatch or I/O error.
-        let (predicted, rows) = self.worker.join().ok()?.ok()?;
-        (predicted == actual).then_some(rows)
-    }
-}
-
 impl FwdModel {
-    pub(crate) fn plan_ple_ahead(&self, psc: &mut PrefillScratch, prompt: &[u32], from: usize, to: usize) -> bool {
+    pub(crate) fn plan_ple_ahead(&self, ahead: &mut PleAhead, psc: &PrefillScratch, prompt: &[u32], from: usize, to: usize) -> bool {
         if !cfg!(all(windows, target_arch = "aarch64")) || self.tp.is_some()
             || crate::opts::var(crate::opt!("n1x-ple-ahead")).is_err()
             || !self.ple.as_ref().is_some_and(|p| p.fx.is_some() && p.ram.get().is_none())
@@ -41,8 +18,7 @@ impl FwdModel {
             || to - from > psc.c {
             return false;
         }
-        psc.ple_next = Some(prompt[from - 2..to].windows(3)
-            .map(|w| [w[0] as i32, w[1] as i32, w[2] as i32]).collect());
+        ahead.plan(&prompt[from - 2..to]);
         true
     }
 }
@@ -811,19 +787,28 @@ impl PleDev {
     /// out[q*2560..], rows split over up to 8 scoped threads (each row depends only on its own
     /// history, so the split cannot change any bit). `reference` = the pre-WP05 decode (XCHECK).
     pub(super) fn rows_par(&self, h3s: &[[i32; 3]], out: &mut [u16], reference: bool) -> Result<()> {
+        self.rows_par_until(h3s, out, reference, None)
+    }
+
+    pub(super) fn rows_par_until(&self, h3s: &[[i32; 3]], out: &mut [u16], reference: bool,
+                                 stop: Option<&std::sync::atomic::AtomicBool>) -> Result<()> {
         let n = h3s.len();
         anyhow::ensure!(out.len() >= n * 2560, "ple rows_par: out {} < {} rows", out.len(), n);
         #[cfg(all(windows, target_arch = "aarch64"))]
         if !reference && self.fx.is_some() && self.ram.get().is_none() && n > 1 {
-            return row_reuse::gather(h3s, out, |sources, out| self.build_rows_par(h3s, out, false, sources));
+            return row_reuse::gather(h3s, out, |sources, out| self.build_rows_par(h3s, out, false, sources, stop));
         }
-        self.build_rows_par(h3s, out, reference, &[])
+        self.build_rows_par(h3s, out, reference, &[], stop)
     }
 
-    fn build_rows_par(&self, h3s: &[[i32; 3]], out: &mut [u16], reference: bool, sources: &[(usize, usize)]) -> Result<()> {
+    fn build_rows_par(&self, h3s: &[[i32; 3]], out: &mut [u16], reference: bool, sources: &[(usize, usize)],
+                      stop: Option<&std::sync::atomic::AtomicBool>) -> Result<()> {
         let n = h3s.len();
         let run = |start: usize, hh: &[[i32; 3]], o: &mut [u16]| -> Result<()> {
             for (q, h) in hh.iter().enumerate() {
+                if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+                    anyhow::bail!("PLE preparation cancelled");
+                }
                 let i = start + q;
                 let (full, pair) = sources.get(i).copied().unwrap_or((i, i));
                 if full != i { continue; }

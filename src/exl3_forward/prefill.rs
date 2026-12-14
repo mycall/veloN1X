@@ -136,8 +136,6 @@ impl FwdModel {
             offs_row: dev.alloc_zeros::<i32>(cfg.num_experts + 1)?,
             cnt: dev.alloc_zeros::<i32>(cfg.num_experts)?,
             moerows: dev.alloc_zeros::<i32>(1)?,
-            ple_next: None,
-            ple_ready: None,
             ple_emb: dev.alloc_zeros::<u16>(c * 2560)?,
             ple_key16: dev.alloc_zeros::<u16>(c * 10240)?,
             ple_val: dev.alloc_zeros::<u16>(c * 2560)?,
@@ -165,7 +163,8 @@ impl FwdModel {
 
     /// PACKPF: the PLE block over a (possibly packed) pass — the n-gram history and the conv history
     /// per segment (each its own slot), the row build and the projections once over all rows.
-    fn ple_forward_segs(&self, l: &Launcher, psc: &mut PrefillScratch, toks: &[i32], segs: &[PfSeg]) -> Result<()> {
+    fn ple_forward_segs(&self, l: &Launcher, psc: &mut PrefillScratch, toks: &[i32], segs: &[PfSeg],
+                        ahead: &mut PleAhead) -> Result<()> {
         let slot = segs[0].slot;
         let multi = segs.len() > 1;
         let ple = match self.ple.as_ref() {
@@ -206,15 +205,20 @@ impl FwdModel {
             // only, so the rows are unchanged; no-op for the RAM table.
             #[cfg(target_os = "linux")]
             ple.prefetch_h3s_par(&h3s, 8);
-            if let Some(prepared) = psc.ple_ready.take().and_then(|job| job.consume(&h3s)) {
+            if let Some(prepared) = ahead.consume(&h3s) {
                 rows.copy_from_slice(&prepared);
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| crate::rprintln!("[N1X] consumed {c} prepared SSD embedding rows"));
             } else {
                 ple.rows_par(&h3s, rows, false)?;
             }
-            if let Some(next) = psc.ple_next.take() {
-                psc.ple_ready = ple::PreparedRows::start(Arc::clone(ple), next);
+            if ahead.planned() {
+                let table = Arc::clone(ple);
+                ahead.start(move |histories, stop| {
+                    let mut rows = vec![0; histories.len() * 2560];
+                    table.rows_par_until(histories, &mut rows, false, Some(stop)).ok()?;
+                    Some(rows)
+                });
             }
             if ple_xcheck_on() {
                 let mut refr = vec![0u16; c * 2560];
@@ -294,14 +298,14 @@ impl FwdModel {
     pub fn prefill_chunk(&self, psc: &mut PrefillScratch, toks: &[i32], pos0: usize,
                          slot: usize, want_logits: bool, ld: Option<&LadderCtx>) -> Result<()> {
         let segs = [PfSeg { r0: 0, n: toks.len(), pos0, slot }];
-        self.prefill_segs_inner(psc, toks, &segs, want_logits, ld, toks.len())
+        self.prefill_segs_inner(psc, toks, &segs, want_logits, ld, toks.len(), &mut PleAhead::default())
     }
 
     /// Capture only the suffix consumed by the scheduler's next draft prime.
     pub(crate) fn prefill_serve_chunk(&self, psc: &mut PrefillScratch, toks: &[i32], pos0: usize,
-                                     slot: usize, draft_rows: usize) -> Result<()> {
+                                     slot: usize, draft_rows: usize, ahead: &mut PleAhead) -> Result<()> {
         let segs = [PfSeg { r0: 0, n: toks.len(), pos0, slot }];
-        self.prefill_segs_inner(psc, toks, &segs, false, None, draft_rows)
+        self.prefill_segs_inner(psc, toks, &segs, false, None, draft_rows, ahead)
     }
 
     /// PACKPF (idea and first implementation: GitHub andersc, veloGB10 fork, PACK-PF): ONE prefill
@@ -326,7 +330,7 @@ impl FwdModel {
             return self.pf_carry_to_slot(psc, sg.slot);
         }
         LT_SEGS.with(|v| *v.borrow_mut() = segs.iter().map(|sg| sg.n).collect());
-        let r = self.prefill_segs_inner(psc, toks, segs, false, None, toks.len());
+        let r = self.prefill_segs_inner(psc, toks, segs, false, None, toks.len(), &mut PleAhead::default());
         LT_SEGS.with(|v| v.borrow_mut().clear());
         r
     }
@@ -385,7 +389,7 @@ impl FwdModel {
     pub fn pf_rows_cap(&self, psc: &PrefillScratch) -> usize { psc.c.min(psc.toks.len()).min(psc.pos_rows.len()) }
 
     fn prefill_segs_inner(&self, psc: &mut PrefillScratch, toks: &[i32], segs: &[PfSeg],
-                          want_logits: bool, ld: Option<&LadderCtx>, draft_rows: usize) -> Result<()> {
+                          want_logits: bool, ld: Option<&LadderCtx>, draft_rows: usize, ahead: &mut PleAhead) -> Result<()> {
         crate::thermal::pace(); // NIGHT1: the thermal governor (every rank, once per prefill pass)
         let c = toks.len();
         anyhow::ensure!(draft_rows <= c, "draft capture exceeds prefill rows");
@@ -548,7 +552,7 @@ impl FwdModel {
             if li == 1 && ple_live {
                 // (layer 0's MoE reduce takes no hook when the PLE follows, so `normed` is false here)
                 if let Some(y) = pend.take() { self.hc_post_rows(&l, psc, y, c)?; } // A5-P2: PLE reads resid
-                self.ple_forward_segs(&l, psc, toks, segs)?;
+                self.ple_forward_segs(&l, psc, toks, segs, ahead)?;
                 profile.mark("ple")?;
             }
             match spl(li) {

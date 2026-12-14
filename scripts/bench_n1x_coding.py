@@ -2,11 +2,43 @@
 
 import argparse
 import hashlib
+import http.client
 import json
 from pathlib import Path
 import re
 import time
 import urllib.request
+
+
+def cancel_prefill(messages):
+    """On a dedicated fresh server, disconnect after a prepared chunk is consumed."""
+    def wait_for(pattern):
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            line = log.readline()
+            if not line:
+                time.sleep(0.025)
+                continue
+            match = re.search(pattern, line)
+            if match:
+                return match
+        raise RuntimeError(f"Timed out waiting for {pattern} in {args.token_log}")
+
+    payload = dict(model=model, messages=messages, stream=True, temperature=0,
+                   max_tokens=128, chat_template_kwargs={"enable_thinking": False})
+    with args.token_log.open(encoding="utf-8", errors="replace") as log:
+        log.seek(0, 2)
+        conn = http.client.HTTPConnection("127.0.0.1", args.port, timeout=120)
+        try:
+            conn.request("POST", "/v1/chat/completions", json.dumps(payload),
+                         {"Content-Type": "application/json"})
+            wait_for(r"consumed \d+ prepared SSD embedding rows")
+        finally:
+            conn.close()
+        match = wait_for(r"prefill slot=\d+ cancelled at pos (\d+) of (\d+)")
+        if not 0 < int(match[1]) < int(match[2]):
+            raise RuntimeError("Expected a mid-prefill cancellation")
+        print(f"Cancelled after {match[1]} of {match[2]} rows", flush=True)
 
 
 def chat(messages):
@@ -57,6 +89,9 @@ parser.add_argument("--port", type=int, default=9123)
 parser.add_argument("--output", type=Path, required=True)
 parser.add_argument("--token-log", type=Path, required=True)
 parser.add_argument("--reference", type=Path, help="previous uncached run")
+parser.add_argument("--cancel-first", action="store_true",
+                    help="Cancel a different prompt before grading. Requires a fresh dedicated "
+                         "server with --n1x-ple-ahead --log-level debug and a reference.")
 parser.add_argument("--expect-reuse", action="store_true",
                     help="Require a cold first turn and reuse through the prior prompt's penultimate token")
 parser.add_argument("--long-source", action="store_true",
@@ -65,6 +100,8 @@ parser.add_argument("--source-dir", type=Path, help="fixed copy of src/exl3_serv
 args = parser.parse_args()
 if args.output.exists():
     parser.error("Choose a new output path")
+if args.cancel_first and not args.reference:
+    parser.error("--cancel-first requires --reference for the recovery comparison")
 url = f"http://127.0.0.1:{args.port}"
 with urllib.request.urlopen(url + "/v1/models", timeout=10) as response:
     model = json.load(response)["data"][0]["id"]
@@ -93,6 +130,8 @@ for i, (question, expected) in enumerate(questions):
         if digest != baseline[0]["messages_sha256"]:
             raise RuntimeError("Initial prompt differs from reference. Use --source-dir with the "
                                "same source snapshot and check --long-source on both runs.")
+        if args.cancel_first:
+            cancel_prefill([dict(role="user", content="Review these Rust modules for correctness.\n" + context)])
     row = chat(messages)
     try:
         answer = json.loads(row["text"])
