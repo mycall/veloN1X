@@ -4,6 +4,9 @@
 
 use super::*;
 
+#[path = "prefill_slice.rs"]
+mod slice;
+
 impl Exl3Scheduler {
     /// Ranks of this scheduler's TP group for the world-aware DDS prior: 1 = no TP (an impossible tp-without-model
     /// pairing keeps the pre-TP-4F value, world 2).
@@ -247,7 +250,16 @@ impl Exl3Scheduler {
         let absorb = crate::exl3_forward::absorb_rmin();
         let cap = psc_rows(c, self.tp.is_some());
         let sys_split = sys_split.filter(|&se| se > from && se < n);
-        let grid = if let Some(se) = sys_split {
+        // Time-based decisions must never diverge across TP ranks or move a checkpoint.
+        let target_ms = if n_dec > 0 && self.tp.is_none() && !self.prefix_on && self.interleave > 0
+            && tx.is_some() && !aligned && !realign && tail.is_none() && sys_split.is_none() && from == 0 {
+            crate::opts::var(crate::opt!("prefill-slice-ms")).ok()
+                .and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
+        } else { 0 };
+        let mut width = c.min(512);
+        let mut grid = if target_ms > 0 {
+            vec![width.min(n)]
+        } else if let Some(se) = sys_split {
             let mut g1 = crate::exl3_forward::plan_grid(from, se, c, realign, None, cap, absorb, aligned);
             let aligned_after = aligned && (se % c == 0 || realign);
             let mut g2 = crate::exl3_forward::plan_grid(se, n, c, realign, tail.filter(|&t| t > se), cap, absorb, aligned_after);
@@ -256,8 +268,8 @@ impl Exl3Scheduler {
         } else {
             crate::exl3_forward::plan_grid(from, n, c, realign, tail, cap, absorb, aligned)
         };
-        let nchunks = grid.len();
-        if absorb.is_some() || c > 2048 {
+        if target_ms == 0 && (absorb.is_some() || c > 2048) {
+            let nchunks = grid.len();
             // TP-4X1 receipts: the grid actually run (only with the new options on; default logs unchanged)
             let mut rows = Vec::with_capacity(grid.len());
             let mut s = from;
@@ -268,10 +280,17 @@ impl Exl3Scheduler {
             crate::drprintln!("[exl3-serve] prefill grid slot={slot} n={} (pos {from}..{n}) C={c}: {nchunks} chunk(s), rows {shown}{}",
                      n - from, if absorb.is_some() { " (absorb-tail)" } else { "" });
         }
-        for (gi, end) in grid.iter().copied().enumerate() {
+        let mut gi = 0;
+        while let Some(&end) = grid.get(gi) {
+            gi += 1;
             self.pool_emergency(); // PFXPOOL2: a long prefill must not run the box into the memory watchdog
             // FP4L-SPEED1: the next chunk's n-gram rows start loading from the drive while this chunk runs
-            if let Some(&next_end) = grid.get(gi + 1) { self.model.ple_warm_ahead(prompt, end, next_end); }
+            if target_ms > 0 && end < n {
+                // Lookahead only warms the page cache. Predict the current width.
+                self.model.ple_warm_ahead(prompt, end, (end + width).min(n));
+            } else if let Some(&next_end) = grid.get(gi) {
+                self.model.ple_warm_ahead(prompt, end, next_end);
+            }
             // (re-borrowed per chunk: the interleave hook at the end of the body needs all of self)
             let psc = self.psc.as_mut().unwrap();
             if pos > from {
@@ -340,13 +359,25 @@ impl Exl3Scheduler {
             if interleave_point(self.interleave, tx.is_some(), end, n) {
                 let t_il = std::time::Instant::now();
                 let ran = self.interleave_steps(slot)?;
+                if target_ms > 0 {
+                    let elapsed = t_il.duration_since(t_chunk).as_millis() as u64;
+                    width = slice::next_width(width, c, target_ms, elapsed, self.lanes.iter().any(Option::is_some));
+                    grid.push((end + width).min(n));
+                }
                 il_points += usize::from(ran > 0);
                 il_steps += ran;
-                if ran > 0 { il_ms += t_il.elapsed().as_secs_f64() * 1e3; }
+                if ran > 0 {
+                    il_ms += t_il.elapsed().as_secs_f64() * 1e3;
+                    // Count completed work even if the joining client disconnects.
+                    crate::metrics::prefill_interleave(1, ran as u64);
+                }
             }
         }
+        let nchunks = grid.len();
+        if target_ms > 0 {
+            crate::drprintln!("[exl3-serve] adaptive prefill slot={slot} target={target_ms}ms chunks={nchunks} last_width={width}");
+        }
         if il_steps > 0 {
-            crate::metrics::prefill_interleave(il_points as u64, il_steps as u64);
             crate::drprintln!("[exl3-serve] prefill-interleave slot={slot}: {il_steps} scheduler step(s) at {il_points} of {} chunk boundaries, \
                               {il_ms:.1} ms of decode (not counted in the prefill line's ms / tok/s)", nchunks.saturating_sub(1));
         }

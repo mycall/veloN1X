@@ -19,6 +19,23 @@ The combined projection preserved every output bit across all six cases. Buildin
 
 Measurements used the 6,144-core N1X at its current clocks with CUDA 13.5. Each cell is the median of six CUDA-event timings, each averaged across ten invocations, after warm-up with rotating arm order. Weights, activations and routing are synthetic, with ten distinct experts chosen uniformly from 512 per token. Input activations are already contiguous and all buffers allocated. Real coding traffic may have different expert overlap. These results cover one operation. End-to-end token parity, recurrent-state isolation, speculative acceptance and inter-token latency still require a serving prototype.
 
+## Extending the shared layout through the down projection
+
+The `--down` arm sends compact SiLU output directly into the routed down projection. Only the final 2,560-wide rows are split. The second half of the random gate/up buffers doubles as synthetic down weights and scales.
+
+All six cases matched every FP16 output bit, both for prepared routes and after the device merge and split. The table gives median CUDA event times on the N1X.
+
+| Prompt rows | Tile | Separate (µs) | Prepared (µs) | Including handoff (µs) |
+|---:|---:|---:|---:|---:|
+| 32 | 1 | 2714 | 2636 | 2647 |
+| 32 | 4 | 3559 | 3476 | 3457 |
+| 256 | 1 | 5874 | 5812 | 5959 |
+| 256 | 4 | 6556 | 6322 | 6599 |
+| 512 | 1 | 6043 | 5919 | 6332 |
+| 512 | 4 | 7480 | 7314 | 7729 |
+
+Only the 32-row cases improved with the handoff included. Keep the separate serving paths. A future experiment could consume compact rows in the weighted reduction.
+
 ## Reproduce
 
 From the repository root in a native ARM64 Visual Studio developer shell with CUDA available, run:
@@ -29,4 +46,5 @@ New-Item -ItemType Directory -Force target/n1x-mixed-expert | Out-Null
 if ($LASTEXITCODE) { throw 'Probe compilation failed' }
 $env:PATH = "$env:CUDA_PATH/bin/arm64;$env:CUDA_PATH/bin;$env:PATH"
 & ./target/n1x-mixed-expert/probe.exe
+& ./target/n1x-mixed-expert/probe.exe --down
 ```

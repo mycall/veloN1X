@@ -588,6 +588,10 @@ impl PleDev {
     /// WP05: the fetch is unchanged; the decode is the exact group rewrite (ple_decode_row_fast)
     /// unless --wp05-off disables `row`.
     pub(super) fn embed_row(&self, uids: &[i64; 16], out: &mut [u16]) -> Result<()> {
+        self.embed_from_head(uids, out, 0)
+    }
+
+    fn embed_from_head(&self, uids: &[i64; 16], out: &mut [u16], first: usize) -> Result<()> {
         if !wp05_on("row") {
             return self.embed_row_ref(uids, out);
         }
@@ -595,7 +599,7 @@ impl PleDev {
         let mut raw = [0u8; PLE_ROW_MAX];
         if let Some(fx) = self.fx.as_ref() {
             // FP4L: NVFP4 rows (e2m1 * e4m3 * gs, one RN to f16)
-            for (hh, &uid) in uids.iter().enumerate() {
+            for (hh, &uid) in uids.iter().enumerate().skip(first) {
                 self.fetch_row(uid, &mut raw)?;
                 fx.decoder.decode(&raw, &mut out[hh * 160..(hh + 1) * 160]);
             }
@@ -777,14 +781,16 @@ impl PleDev {
         self.build_rows_par(h3s, out, reference, &[])
     }
 
-    fn build_rows_par(&self, h3s: &[[i32; 3]], out: &mut [u16], reference: bool, sources: &[usize]) -> Result<()> {
+    fn build_rows_par(&self, h3s: &[[i32; 3]], out: &mut [u16], reference: bool, sources: &[(usize, usize)]) -> Result<()> {
         let n = h3s.len();
         let run = |start: usize, hh: &[[i32; 3]], o: &mut [u16]| -> Result<()> {
             for (q, h) in hh.iter().enumerate() {
-                if !sources.is_empty() && sources[start + q] != start + q { continue; }
+                let i = start + q;
+                let (full, pair) = sources.get(i).copied().unwrap_or((i, i));
+                if full != i { continue; }
                 let uids = self.ngram_uids(h);
                 let row = &mut o[q * 2560..(q + 1) * 2560];
-                if reference { self.embed_row_ref(&uids, row)?; } else { self.embed_row(&uids, row)?; }
+                if reference { self.embed_row_ref(&uids, row)?; } else { self.embed_from_head(&uids, row, if pair == i { 0 } else { 8 })?; }
             }
             Ok(())
         };
@@ -799,7 +805,7 @@ impl PleDev {
             let hs: Vec<_> = h3s.chunks(per).zip(out[..n * 2560].chunks_mut(per * 2560)).enumerate()
                 .filter_map(|(i, (hh, o))| {
                     let start = i * per;
-                    if !sources.is_empty() && !sources[start..start + hh.len()].iter().any(|&src| src >= start) {
+                    if !sources.is_empty() && !sources[start..start + hh.len()].iter().any(|&(full, _)| full >= start) {
                         return None;
                     }
                     Some(s.spawn(move || { crate::cpu_affinity::pin_worker(); run(start, hh, o) }))

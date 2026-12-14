@@ -1,6 +1,15 @@
 #include "gpu_fp4l.cu"
 #include <type_traits>
 
+// Prefill keeps its own tile routing. Reuse the two exponentials per thread
+// without running decode's slot compaction or last-block synchronization.
+extern "C" __global__ __launch_bounds__(256) void xf_router_prefill_512(
+        int* ids, float* weights, const float* logits) {
+    XF_PDL_ENTRY();
+    extern __shared__ float sm[];
+    xf_router_select<true>(ids, weights, logits, 512, 10, sm);
+}
+
 // One 256-thread block selects ten of 512 experts for a decode row. The last
 // arriving block constructs the first-seen slot order and a token mask per slot.
 // The FP4L consumers address weights by idxmap and need no trellis word offsets.

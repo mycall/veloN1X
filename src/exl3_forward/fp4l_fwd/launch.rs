@@ -30,6 +30,11 @@ pub(crate) fn hc_fuse_grid(cap: u32) -> u32 {
 /// `b` rows of fp32 logits at `logits` -> ids / wts (device pointers).
 pub(crate) fn router_topk(l: &Launcher, ids: u64, wts: u64, logits: u64, ne: usize, k: usize, b: usize) -> Result<()> {
     anyhow::ensure!(k * 8 <= 256 && ne >= k, "FP4L router top-k: k {k} / ne {ne} outside the kernel's contract");
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    if ne == 512 && k == 10 && b > 16 {
+        return xflaunch!(l, "xf_router_prefill_512", (b as u32, 1, 1), (256, 1, 1), 5120,
+                         (ids, wts, logits));
+    }
     xflaunch!(l, "xf_router_topk", (b as u32, 1, 1), (256, 1, 1), ((256 + ne + 512) * 4) as u32,
               (ids, wts, logits, ne as i32, k as i32, b as i32))
 }

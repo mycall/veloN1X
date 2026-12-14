@@ -7,6 +7,7 @@
 #include <numeric>
 #include <random>
 #include <vector>
+#include <string>
 
 static constexpr int hidden = 2560, intermediate = 640, experts = 512, picks = 10;
 
@@ -80,22 +81,22 @@ __global__ void merge_routes(const int* pf_offsets, const int* pf_counts, const 
     }
 }
 
-__global__ void split_projection(const __half* joint, const int* offsets, const int* counts,
+__global__ void split_projection(int width, const __half* joint, const int* offsets, const int* counts,
                                  const int* pf_offsets, const int* pf_counts, const int* decode,
                                  __half* pf, __half* dec) {
     int e = blockIdx.x;
-    for (int i=threadIdx.x; i<pf_counts[e]*intermediate; i+=blockDim.x) {
-        pf[pf_offsets[e]*intermediate+i] = joint[offsets[e]*intermediate+i];
+    for (int i=threadIdx.x; i<pf_counts[e]*width; i+=blockDim.x) {
+        pf[pf_offsets[e]*width+i] = joint[offsets[e]*width+i];
     }
     if (counts[e] == pf_counts[e]) return;
     int slot = 0;
     while (decode[slot] != e) ++slot;
-    for (int i=threadIdx.x; i<intermediate; i+=blockDim.x) {
-        dec[slot*intermediate+i] = joint[(offsets[e]+pf_counts[e])*intermediate+i];
+    for (int i=threadIdx.x; i<width; i+=blockDim.x) {
+        dec[slot*width+i] = joint[(offsets[e]+pf_counts[e])*width+i];
     }
 }
 
-static void probe(int prompt, int mt, const Buffer<uint8_t>& weights, const Buffer<uint8_t>& scales,
+static void probe(bool down, int prompt, int mt, const Buffer<uint8_t>& weights, const Buffer<uint8_t>& scales,
                   const Buffer<float>& gains, std::mt19937& random) {
     std::vector<std::vector<int>> routes(experts);
     std::vector<int> permutation(experts);
@@ -114,15 +115,20 @@ static void probe(int prompt, int mt, const Buffer<uint8_t>& weights, const Buff
     std::vector<__half> activations((prompt + 1) * hidden);
     for (auto& x : activations) x = __float2half((int(random() % 2001) - 1000) * 0.001f);
     Buffer<__half> x(activations);
-    Buffer<__half> pf(before.rows.size()*intermediate), dec(picks*intermediate), joint(after.rows.size()*intermediate);
-    check(cudaMemset(pf.ptr, 0xa5, before.rows.size()*intermediate*2));
-    check(cudaMemset(dec.ptr, 0xa5, picks*intermediate*2));
-    check(cudaMemset(joint.ptr, 0x5a, after.rows.size()*intermediate*2));
+    const int width = down ? hidden : intermediate;
+    Buffer<__half> pf_mid(before.rows.size()*intermediate), dec_mid(picks*intermediate),
+                   joint_mid(after.rows.size()*intermediate);
+    Buffer<__half> pf(before.rows.size()*width), dec(picks*width), joint(after.rows.size()*width);
+    check(cudaMemset(pf.ptr, 0xa5, before.rows.size()*width*2));
+    check(cudaMemset(dec.ptr, 0xa5, picks*width*2));
+    check(cudaMemset(joint.ptr, 0x5a, after.rows.size()*width*2));
     Buffer<int> tile_capacity(2*(separate.blocks+picks));
     auto run = [&](int variant) {
         const bool merge = variant != 0;
         auto& p = merge ? mixed : separate;
-        auto* y = merge ? joint.ptr : pf.ptr;
+        auto* out = merge ? joint.ptr : pf.ptr;
+        auto* y = down ? (merge ? joint_mid.ptr : pf_mid.ptr) : out;
+        auto* d = down ? dec_mid.ptr : dec.ptr;
         auto* tiles = p.tiles.ptr;
         int blocks = p.blocks;
         if (variant == 2) {
@@ -143,21 +149,38 @@ static void probe(int prompt, int mt, const Buffer<uint8_t>& weights, const Buff
                 tiles,p.ntiles.ptr,p.offsets.ptr,p.counts.ptr,hidden,intermediate | (mt<<16));
         }
         if (!merge) xf_nv4_decode_gu_silu<<<dim3(intermediate/32,picks),128>>>(weights.ptr,scales.ptr,gains.ptr,
-            x.ptr+prompt*hidden,dec.ptr,idx.ptr,active.ptr,1,hidden,intermediate);
-        if (variant == 2) split_projection<<<experts,128>>>(joint.ptr,p.offsets.ptr,p.counts.ptr,
+            x.ptr+prompt*hidden,d,idx.ptr,active.ptr,1,hidden,intermediate);
+        if (down) {
+            // Keep the compact expert-major activation layout through both projections.
+            // The synthetic down matrix uses the second half of the random code/scale buffers.
+            const auto* w = weights.ptr + size_t(experts)*hidden*intermediate/2;
+            const auto* sc = scales.ptr + size_t(experts)*hidden*intermediate/16;
+            const dim3 dn_grid(hidden/128, blocks);
+            const int kn = intermediate | (hidden << 16), nm = hidden | (mt << 16);
+            if (mt == 1) {
+                xf_nv4_tiles_m1<<<dn_grid,256>>>(w,sc,gains.ptr,y,nullptr,out,tiles,p.ntiles.ptr,
+                    p.offsets.ptr,p.counts.ptr,kn,nm);
+            } else {
+                xf_nv4_tc<<<dn_grid,256>>>(w,sc,gains.ptr,y,nullptr,out,tiles,p.ntiles.ptr,
+                    p.offsets.ptr,p.counts.ptr,kn,nm);
+            }
+            if (!merge) xf_nv4_moe<<<dim3(hidden/64,picks),128>>>(w,sc,gains.ptr,d,intermediate,
+                dec.ptr,idx.ptr,active.ptr,1,intermediate,hidden,hidden);
+        }
+        if (variant == 2) split_projection<<<experts,128>>>(width,joint.ptr,p.offsets.ptr,p.counts.ptr,
             separate.offsets.ptr,separate.counts.ptr,idx.ptr,pf.ptr,dec.ptr);
         check(cudaGetLastError());
     };
     run(0); run(1);
-    std::vector<uint16_t> a(before.rows.size()*intermediate), b(picks*intermediate), c(after.rows.size()*intermediate);
+    std::vector<uint16_t> a(before.rows.size()*width), b(picks*width), c(after.rows.size()*width);
     check(cudaMemcpy(a.data(),pf.ptr,a.size()*2,cudaMemcpyDeviceToHost));
     check(cudaMemcpy(b.data(),dec.ptr,b.size()*2,cudaMemcpyDeviceToHost));
     check(cudaMemcpy(c.data(),joint.ptr,c.size()*2,cudaMemcpyDeviceToHost));
     for (int e=0;e<experts;++e) {
         for (int j=0;j<after.counts[e];++j) {
-            const auto* ref = j < before.counts[e] ? a.data()+(before.offsets[e]+j)*intermediate :
-                b.data()+(std::find(decode.begin(),decode.end(),e)-decode.begin())*intermediate;
-            if (!std::equal(ref,ref+intermediate,c.data()+(after.offsets[e]+j)*intermediate)) {
+            const auto* ref = j < before.counts[e] ? a.data()+(before.offsets[e]+j)*width :
+                b.data()+(std::find(decode.begin(),decode.end(),e)-decode.begin())*width;
+            if (!std::equal(ref,ref+width,c.data()+(after.offsets[e]+j)*width)) {
                 std::fprintf(stderr,"mismatch prompt=%d MT=%d expert=%d row=%d\n",prompt,mt,e,j);
                 std::exit(1);
             }
@@ -191,7 +214,9 @@ static void probe(int prompt, int mt, const Buffer<uint8_t>& weights, const Buff
     check(cudaEventDestroy(start)); check(cudaEventDestroy(stop));
 }
 
-int main() {
+int main(int argc, char** argv) {
+    const bool down = argc == 2 && std::string(argv[1]) == "--down";
+    if (argc > 1 && !down) return 2;
     std::mt19937 random(8021);
     size_t n = size_t(experts)*intermediate*hidden;
     std::vector<uint8_t> w(n), s(n/8);
@@ -202,5 +227,5 @@ int main() {
     for(auto& v:g) v=0.03f+float(random()%997)*0.0001f;
     Buffer<uint8_t> weights(w), scales(s); Buffer<float> gains(g);
     std::puts("prompt_rows,mt,pair,separate_us,mixed_us,with_handoff_us");
-    for (int rows : {32, 256, 512}) for (int mt : {1,4}) probe(rows,mt,weights,scales,gains,random);
+    for (int rows : {32, 256, 512}) for (int mt : {1,4}) probe(down,rows,mt,weights,scales,gains,random);
 }

@@ -58,6 +58,9 @@ impl Exl3Scheduler {
     /// a stretch must also pay for the batch; everything that keys on a lone STREAM (the DFlash2 ring) keeps `solo`.
     pub(super) fn step_mtp_ex(&mut self, s: usize, solo: bool, busy_copy: Option<f64>) -> Result<()> {
         let copy_ok = solo || busy_copy.is_some();
+        // Between prefill chunks the joining request owns the shared DFlash2 ring.
+        // An interleaved lane can still verify with the pack MTP head.
+        let use_df2_ring = solo && !self.in_prefill;
         crate::metrics::lane_pack_round(1); // arm = serial (a lone speculative lane round)
         let k = self.mtp_k;
         let af = crate::exl3_forward::a_flags();
@@ -179,7 +182,7 @@ sparse switch (depth {k_eff} -> {kd}; --qsa-row-regime 0 = rounds may straddle i
         // is a DF2 round with fresh conditioning. Ring rows over a shared prefix are
         // exact (request 1 wrote them); a different prompt self-heals within a few
         // rounds. Counted on `exl3_df2_reanchor_total`.
-        if !plain_step && solo && p >= 1
+        if !plain_step && use_df2_ring && p >= 1
             && self.df2.as_ref().map_or(false, |r| r.nprev() + 1 > p)
         {
             // ISSUES 126: rewind to `p` so the gate (nprev == p, the trunk's invariant) matches THIS
@@ -237,7 +240,7 @@ sparse switch (depth {k_eff} -> {kd}; --qsa-row-regime 0 = rounds may straddle i
                 }
             }
             (self.model.copy_round(&mut self.sc, head, s, b, p, tap_row, drafts, t0)?, 0.0, Vec::new())
-        } else if solo && self.df2.as_ref().is_some_and(|r| r.nprev() + 1 == p) {
+        } else if use_df2_ring && self.df2.as_ref().is_some_and(|r| r.nprev() + 1 == p) {
             // ISSUES[94] DF2 (Fix1, 2026-10-16): the DFlash2 chain round owns the solo
             // speculative step whenever it is armed and its ring is fresh — INCLUDING under
             // `draft_conf > 0`: the WP23 adaptive draft-stop is pack-MTP-head machinery (it
@@ -359,7 +362,7 @@ sparse switch (depth {k_eff} -> {kd}; --qsa-row-regime 0 = rounds may straddle i
             self.cal.decay_step();
             (o, 0.0, confs)
         } else {
-            if solo && self.df2.is_some() {
+            if use_df2_ring && self.df2.is_some() {
                 // DF2 engaged but the ring is stale for this lane (`nprev != p`: the lane
                 // prefilled while another lane held the chain, or the artifact never primed
                 // this window): the pack MTP serves the round and the fallback is COUNTED —
@@ -372,7 +375,7 @@ sparse switch (depth {k_eff} -> {kd}; --qsa-row-regime 0 = rounds may straddle i
         // fallback), re-prime the DF2 ring from the taps that round's target forward captured
         // (every solo forward writes the staging sink), so the next solo round is DF2 again
         // instead of falling back forever. `df2_round` advanced the ring for its own rounds.
-        if solo && self.df2.is_some() && !df2_served {
+        if use_df2_ring && self.df2.is_some() && !df2_served {
             if let Some(r) = self.df2.as_mut() {
                 if let Err(e) = self.model.df2_reprime(r, out.a + 1) {
                     eprintln!("[exl3-serve] df2 reprime after fallback round failed: {e}");

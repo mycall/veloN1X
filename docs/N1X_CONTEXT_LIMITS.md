@@ -412,3 +412,21 @@ pwsh -NoProfile -File scripts/measure_n1x_context.ps1 -OutputDirectory target/co
 ```
 
 For the post-reboot comparison, keep the existing release binary and run the second command with `-OutputDirectory target/context-8gb`. The sweep records its executable digest, admission outcomes, effective server configuration, full request/response data, per-stream usage and timing, and group results. Use `-Clients 4` to repeat one width. Run `scripts/inspect_n1x_runtime.ps1 -EnginePid <pid> -OutFile <path.json>` while a model is loaded to inspect the actual DLL paths, PE machine and CPU sets. Run `scripts/test_n1x.ps1 -SkipBuild -StageRuntime` with the GPU free to test the release binary from a staging directory with a space and a Unicode character, a restricted runtime PATH and the local pack.
+
+### Resuming the concurrent-client matrix
+
+For an already running server, `scripts/bench_n1x_matrix.ps1` measures 2, 4 and 8 concurrent clients at 4K, 16K, 32K and 64K positions. Use one output directory per server configuration. Rerunning the command reuses completed cells and keeps partial stream records in their original directories. Add `-SummaryOnly` to rebuild the summary from completed cells offline.
+
+```powershell
+pwsh -NoProfile -File scripts/bench_n1x_matrix.ps1 -Port 9123 -OutputDirectory target/matrix-base
+pwsh -NoProfile -File scripts/bench_n1x_matrix.ps1 -OutputDirectory target/matrix-base -SummaryOnly
+```
+
+The baseline stream records recovered from the interrupted sweep give the following results. Each client generated 128 tokens and recalled its own key. The gap measures time between consecutive content events on one stream, and excludes the initial wait. Aggregate throughput includes that initial wait.
+
+| Positions per client | Clients | Longest time to first content (s) | Longest event gap (s) | Aggregate output tokens/s |
+|---:|---:|---:|---:|---:|
+| 4,096 | 2 | 8.23 | 1.10 | 17.79 |
+| 4,096 | 4 | 16.22 | 1.79 | 22.05 |
+| 4,096 | 8 | 33.69 | 2.57 | 22.71 |
+| 16,384 | 2 | 32.45 | 1.57 | 7.01 |

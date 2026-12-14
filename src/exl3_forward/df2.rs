@@ -110,6 +110,9 @@ impl FwdModel {
         // drafts[0] matched the target's argmax every round — 2026-10-16, .14).
         // Layout: d_vec[0..k-1] plain draft ids (kernel loop bounds a < k; pad is never read).
         {
+            // The external drafter does not stage the metadata normally written by
+            // the MTP draft chain. Device re-prime reads it after verification.
+            self.dev.htod_copy_into(vec![b, p as i32, slot as i32, sc.rq_dctr], &mut sc.draft_meta)?;
             let mut d_w = drafts.clone();
             d_w.resize(sc.d_dev.len(), 0);
             self.dev.htod_copy_into(d_w, &mut sc.d_dev)?;
