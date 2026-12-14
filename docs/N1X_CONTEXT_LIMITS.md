@@ -855,3 +855,50 @@ The baseline stream records recovered from the interrupted sweep give the follow
 | 4,096 | 4 | 16.22 | 1.79 | 22.05 |
 | 4,096 | 8 | 33.69 | 2.57 | 22.71 |
 | 16,384 | 2 | 32.45 | 1.57 | 7.01 |
+
+### Longer single-client prompts on N1X
+
+Release `d973c91`, Interactive profile, one cold request per size per mode,
+512 sampled tokens, 64K followed by 128K on each server. Use
+`scripts/bench_n1x_fixed.py --sampled --cells 1x65536 1x131072` with
+`--port`, `--output` and `--token-log` on fresh servers with `-DumpTokens`.
+Run plain decoding (`--mtp off --lane-pack off --fp4l-mtp-sidecar off`,
+omit draft options) first and pass that
+JSON as `--reference` for DFlash2 k=3 with `--spec-sampling replay`.
+
+| Target | Mode | First content (s) | Decode tok/s | Output tok/s including prompt |
+|---|---|---:|---:|---:|
+| 64K | Plain | 35.79 | 24.46 | 9.03 |
+| 64K | Replay | 38.34 | 30.58 | 9.30 |
+| 128K | Plain | 74.17 | 25.87 | 5.45 |
+| 128K | Replay | 85.32 | 32.77 | 5.07 |
+
+Both prompt hashes, generated texts and all 1,024 output token IDs matched.
+This checks seeded reproducibility. The fixed-length task does not score
+answer correctness. Both servers logged thermal pacing during the 128K test.
+Replay saved about four seconds of decode per request, which covered the extra
+initial wait at 64K only. Repeat with controlled temperatures before choosing
+a cold-prompt policy from these timings.
+
+### Long Rust conversation
+
+On the same release, run `scripts/bench_n1x_coding.py --long-source` with
+`--port`, `--output` and `--token-log` on a fresh Interactive server with
+`-DumpTokens` and `--spec-sampling replay`. Disable prefix caching for the
+reference, then restart with caching on and add `--expect-reuse --reference
+<uncached.json>` to the benchmark. The questions use greedy decoding. For
+comparisons across revisions, pass the same seven-file snapshot of
+`src/exl3_serve` via `--source-dir` to both runs.
+
+| Turn | Prompt tokens | Reused | First content without reuse (s) | First content with reuse (s) |
+|---|---:|---:|---:|---:|
+| 1 | 74,758 | 0 | 62.959 | 63.828 |
+| 2 | 74,826 | 74,757 | 49.078 | 0.368 |
+| 3 | 74,968 | 74,825 | 51.253 | 0.460 |
+
+All three integer arrays were correct in both runs. The prompts, token IDs
+and answer text matched across configurations. The two follow-ups together
+took 1.725 seconds through completion with reuse versus 101.241 seconds
+without. The uncached run logged thermal pacing. This single conversation
+checks prompt-end reuse on an uninterrupted lane. Eviction, edits to the
+original source and concurrent clients remain separate workloads.

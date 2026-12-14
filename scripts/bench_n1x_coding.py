@@ -57,7 +57,10 @@ parser.add_argument("--port", type=int, default=9123)
 parser.add_argument("--output", type=Path, required=True)
 parser.add_argument("--token-log", type=Path, required=True)
 parser.add_argument("--reference", type=Path, help="previous uncached run")
-parser.add_argument("--expect-reuse", action="store_true")
+parser.add_argument("--expect-reuse", action="store_true",
+                    help="Require a cold first turn and reuse through the prior prompt's penultimate token")
+parser.add_argument("--long-source", action="store_true",
+                    help="Include surrounding serving modules between the three source files")
 parser.add_argument("--source-dir", type=Path, help="fixed copy of src/exl3_serve for cross-revision runs")
 args = parser.parse_args()
 if args.output.exists():
@@ -67,6 +70,9 @@ with urllib.request.urlopen(url + "/v1/models", timeout=10) as response:
     model = json.load(response)["data"][0]["id"]
 src = args.source_dir or Path(__file__).resolve().parents[1] / "src" / "exl3_serve"
 files = ["scheduler.rs", "prefill_slice.rs", "admission.rs"]
+if args.long_source:
+    files = ["scheduler.rs", "pool.rs", "prefill.rs", "prefill_slice.rs",
+             "mtp_round.rs", "pack.rs", "admission.rs"]
 context = "\n".join(f"{name}\n```rust\n{(src/name).read_text(encoding='utf-8')}\n```" for name in files)
 questions = [
     ("Evaluate short_slots(chunk, free) in order for (1024, 7), (2048, 3), (4096, 1) and (4096, 0).",
@@ -94,8 +100,13 @@ for i, (question, expected) in enumerate(questions):
     args.output.write_text(json.dumps(results, indent=2))
     print(f"Turn {i+1} cached {row['cached']}/{row['prompt']}, first {row['first_s']:.3f}s, "
           f"wall {row['wall_s']:.3f}s, answer {row['text']!r}", flush=True)
-    if bool(row["cached"]) != (args.expect_reuse and i > 0):
-        raise RuntimeError("Unexpected prefix cache behavior")
+    if args.expect_reuse and i > 0:
+        # The prompt-end snapshot leaves one token for the next forward pass.
+        minimum = results[i-1]["prompt"] - 1
+        if not minimum <= row["cached"] <= row["prompt"]:
+            raise RuntimeError(f"Expected at least {minimum} reused tokens, got {row['cached']}")
+    elif row["cached"]:
+        raise RuntimeError("Expected a cold prompt")
     messages.append(dict(role="assistant", content=row["text"]))
 if not all(r["correct"] and r.get("matches", True) for r in results):
     raise RuntimeError("Incorrect answer or reference mismatch")
